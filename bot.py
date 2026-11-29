@@ -30,7 +30,7 @@ MEDIA_TYPES = {
     ".webp": "image/webp",
     ".mp4": "video/mp4",
 }
-ROLE_ID = "1572719490435653813"  # Rola oznaczana w każdym poście; pusty tekst wyłącza oznaczanie
+ROLE_ID = ""  # Pusty tekst wyłącza oznaczanie roli w postach
 SOURCE_PREFIXES = {"reddit": "r/", "user": "u/", "redgifs": "redgifs/"}
 
 DISCORD_API = "https://discord.com/api/v10"
@@ -205,6 +205,16 @@ def post_url(source: dict) -> str:
     return html.unescape((source.get("url_overridden_by_dest") or source.get("url") or "").strip())
 
 
+def normalized_media_url(url: str) -> str:
+    """Ujednolica URL mediów do porównywania duplikatów (bez query/fragmentu)."""
+    parsed = urlparse(url)
+    host = parsed.netloc.lower()
+    path = parsed.path.rstrip("/")
+    if not host or not path:
+        return ""
+    return f"{host}{path}"
+
+
 def redgifs_id_from_url(url: str) -> str:
     match = re.search(r"redgifs\.com/(?:watch|ifr)/([A-Za-z0-9_-]+)", url, re.IGNORECASE)
     if match:
@@ -224,11 +234,26 @@ def post_keys(post_data: dict) -> list[str]:
 
     url = post_url(source)
     host = urlparse(url).netloc.lower()
+    media_key = normalized_media_url(url)
+    if media_key:
+        keys.append(f"url:{media_key}")
+
+    # Galeria może wracać wielokrotnie pod innymi ID postów; dodaj klucze każdego elementu
+    for gallery_url in extract_gallery_urls(source):
+        gallery_key = normalized_media_url(gallery_url)
+        if gallery_key:
+            keys.append(f"url:{gallery_key}")
+
+    # Dla natywnego wideo Reddita użyj końcowego fallback_url (jeśli jest)
+    rv = ((source.get("secure_media") or source.get("media") or {}).get("reddit_video")) or {}
+    fallback_url = html.unescape((rv.get("fallback_url") or "").strip())
+    fallback_key = normalized_media_url(fallback_url)
+    if fallback_key:
+        keys.append(f"url:{fallback_key}")
+
     if "redgifs.com" in host:
         # Ten sam prefiks co w niszach RedGifs, więc film z Reddita nie wróci też z niszy
         keys.append(f"redgifs:{redgifs_id_from_url(url)}")
-    elif host in ("i.redd.it", "i.imgur.com"):
-        keys.append(f"url:{host}{urlparse(url).path}")
     return list(dict.fromkeys(keys))
 
 
@@ -298,7 +323,7 @@ def extract_gallery_urls(source: dict) -> list[str]:
         media_url = best.get("gif") or best.get("mp4") or best.get("u")
         if media_url:
             urls.append(html.unescape(media_url))
-    return urls
+    return list(dict.fromkeys(urls))
 
 
 def get_redgifs_token() -> str | None:
