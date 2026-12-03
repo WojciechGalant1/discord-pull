@@ -30,7 +30,7 @@ def source_option(description, autocomplete):
 
 
 COMMANDS = [
-    command("when", "When new content will be posted in a channel",
+    command("when", "When each source will post next (per source in the channel)",
             [channel_option("Channel to check (defaults to the current one)")]),
     command("list", "List all sources and their channels"),
     command("add", "Add a source: r/subreddit, u/user or redgifs/niche",

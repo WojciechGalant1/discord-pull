@@ -104,14 +104,18 @@ def save_schedule(sources: list, next_index: int):
     """Plik, z którego komenda /when wylicza czas następnej wysyłki każdego źródła."""
     previous = read_json(SCHEDULE_FILE, {}).get("interval_minutes")
     interval = int(RUN_INTERVAL_MINUTES) if RUN_INTERVAL_MINUTES.isdigit() else previous or 10
+    n = len(sources) or 1
     schedule = {
         "last_run": int(time.time()),
         "interval_minutes": interval,
+        "sources_per_run": SOURCES_PER_RUN,
         "sources": [
             {
                 "source": source_label(kind, name),
-                "channel_id": channel_id,
-                "runs_ahead": ((i - next_index) % len(sources)) // SOURCES_PER_RUN,
+                "channel_id": str(channel_id),
+                # 0 = następne w kolejce; /when liczy z tego osobny czas dla każdego źródła
+                "queue_offset": (i - next_index) % n,
+                "runs_ahead": ((i - next_index) % n) // SOURCES_PER_RUN,
             }
             for i, (kind, name, channel_id) in enumerate(sources)
         ],

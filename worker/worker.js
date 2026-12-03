@@ -342,20 +342,44 @@ async function whenText(env, interaction) {
 
   const now = Math.floor(Date.now() / 1000);
   const interval = (schedule.interval_minutes || DEFAULT_INTERVAL_MINUTES) * 60;
+  const perRun = schedule.sources_per_run || 5;
+  // Średni czas obsłużenia jednego źródła w przebiegu Actions (download + upload)
+  const secondsPerSource = 45;
   // Cron Trigger uruchamia bota w pełnych wielokrotnościach interwału; jeśli przebieg z bieżącego terminu
   // jeszcze się nie zapisał, kolejka w schedule.json jest o jeden przebieg do tyłu
   const currentTick = Math.floor(now / interval) * interval;
   const base = (schedule.last_run < currentTick ? currentTick : currentTick + interval) + 60;
 
-  const channelId = option(interaction, "channel") || interaction.channel_id;
-  const forChannel = schedule.sources.filter((source) => source.channel_id === channelId);
-  const sources = forChannel.length ? forChannel : schedule.sources;
+  const channelId = String(option(interaction, "channel") || interaction.channel_id || "");
+  const forChannel = (schedule.sources || []).filter((source) => String(source.channel_id) === channelId);
+  const scoped = forChannel.length > 0;
+  const sources = [...(scoped ? forChannel : schedule.sources || [])].sort((a, b) => {
+    const ao = a.queue_offset ?? a.runs_ahead * perRun;
+    const bo = b.queue_offset ?? b.runs_ahead * perRun;
+    return ao - bo || String(a.source).localeCompare(String(b.source));
+  });
 
-  const lines = [forChannel.length ? `**Next posts in <#${channelId}>:**` : "**Next posts:**"];
+  if (!sources.length) {
+    return scoped
+      ? `No scheduled sources for <#${channelId}>. Add one with /add, or wait for the next bot run.`
+      : "No sources in the schedule yet.";
+  }
+
+  const lines = [
+    scoped
+      ? `**Next posts in <#${channelId}>** (${sources.length} source${sources.length === 1 ? "" : "s"}):`
+      : "**Next posts (all sources):**",
+  ];
   for (const source of sources) {
-    const at = base + source.runs_ahead * interval;
-    const when = at <= now ? "now" : `<t:${at}:R>`;
-    lines.push(forChannel.length ? `\`${source.source}\` ${when}` : `\`${source.source}\` → <#${source.channel_id}> ${when}`);
+    const offset = source.queue_offset ?? source.runs_ahead * perRun;
+    const at = base + Math.floor(offset / perRun) * interval + (offset % perRun) * secondsPerSource;
+    const when = at <= now ? "**now**" : `<t:${at}:R>`;
+    const clock = at <= now ? "" : ` · <t:${at}:t>`;
+    lines.push(
+      scoped
+        ? `\`${source.source}\` — ${when}${clock}`
+        : `\`${source.source}\` → <#${source.channel_id}> — ${when}${clock}`,
+    );
   }
   lines.push("", `Last bot run: <t:${schedule.last_run}:R>. Times are approximate.`);
   if (now - schedule.last_run > 3 * interval) {

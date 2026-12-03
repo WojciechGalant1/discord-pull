@@ -29,7 +29,7 @@ Albo Actions → **Cleanup duplicate / dead posts** (input `apply` = `apply` że
 | `/remove source:…` | Usuwa źródło (podpowiada listę). | j.w. |
 | `/post source:…` | Wysyła posty z wybranego źródła od razu, bez czekania na kolejkę. | j.w. |
 | `/list` | Pokazuje wszystkie źródła. | wszyscy |
-| `/when [channel:#kanał]` | Za ile pojawią się nowe treści na kanale. | wszyscy |
+| `/when [channel:#kanał]` | Za ile każde źródło na kanale wrzuci kolejny post (osobny czas per źródło). | wszyscy |
 
 Odpowiedzi widzi tylko osoba, która wpisała komendę. Kto może używać której komendy, zmienisz w **Ustawieniach serwera → Integracje → nazwa bota**, np. pozwalając na `/add` wybranej roli.
 
