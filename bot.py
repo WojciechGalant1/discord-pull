@@ -452,13 +452,11 @@ def resolve_redgifs_mp4(gif_id: str, urls: dict | None = None) -> bytes | None:
     return None
 
 
-def message_header(title: str) -> str:
-    parts = []
+def message_header(_title: str = "") -> str:
+    """Bez tytułu posta — tylko opcjonalny ping roli; media idą jako załączniki."""
     if ROLE_ID:
-        parts.append(f"<@&{ROLE_ID}>")
-    if title:
-        parts.append(f"**{title}**")
-    return " ".join(parts)
+        return f"<@&{ROLE_ID}>"
+    return ""
 
 
 def post_to_discord(channel_id: str, content: str, files: list[tuple] | None = None, embeds: bool = True) -> bool:
