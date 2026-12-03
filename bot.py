@@ -14,9 +14,12 @@ STATE_FILE = "posted.json"
 ROTATION_FILE = "rotation.json"
 SCHEDULE_FILE = "schedule.json"
 SOURCES_FILE = "sources.json"
-# ID posta + url/redgifs/sha256; przycinanie chroni klucze mediów (patrz trim_posted_history)
-MAX_HISTORY = 15000
-MEDIA_KEY_PREFIXES = ("url:", "sha256:", "redgifs:")
+# ID posta + url/redgifs/sha256/ahash; przycinanie chroni klucze mediów (patrz trim_posted_history)
+MAX_HISTORY = 20000
+MEDIA_KEY_PREFIXES = ("url:", "sha256:", "ahash:", "redgifs:")
+# Average-hash obrazów (16x16 → 256 bit). Reupload z inną kompresją ≈ dystans 0–5.
+AHASH_SIZE = 16
+AHASH_MAX_DISTANCE = 8
 SOURCES_PER_RUN = 5  # Ile kolejnych źródeł z kolejki obsłużyć w jednym przebiegu
 TOP_DAY_LIMIT = 5  # Ile najlepszych postów z TOP dnia (top/?t=day) sprawdzać w każdym przebiegu
 MAX_UPLOAD_BYTES = int(9.5 * 1024 * 1024)  # Bezpieczny limit załącznika na serwerze bez boostów (10 MiB)
@@ -123,7 +126,7 @@ def load_posted_history():
 
 
 def trim_posted_history(history_list, limit: int = MAX_HISTORY) -> list:
-    """Przy nadmiarze wyrzuca najpierw gołe ID postów; url/sha256/redgifs zostają dłużej."""
+    """Przy nadmiarze wyrzuca najpierw gołe ID postów; url/sha256/ahash/redgifs zostają dłużej."""
     items = list(dict.fromkeys(history_list))
     if len(items) <= limit:
         return items
@@ -238,6 +241,54 @@ def normalized_media_url(url: str) -> str:
 def media_hash_key(data: bytes) -> str:
     """Klucz dokładnej treści pliku — ten sam obraz/wideo pod innym URL-em ma ten sam hash."""
     return f"sha256:{hashlib.sha256(data).hexdigest()}"
+
+
+def image_ahash_key(data: bytes) -> str | None:
+    """Perceptual average-hash — ten sam obraz po reuploadzie / innej kompresji."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    try:
+        img = Image.open(io.BytesIO(data))
+        img.load()
+        img = img.convert("L").resize((AHASH_SIZE, AHASH_SIZE), Image.Resampling.LANCZOS)
+        pixels = list(img.getdata())
+        avg = sum(pixels) / len(pixels)
+        bits = 0
+        for i, p in enumerate(pixels):
+            if p >= avg:
+                bits |= 1 << i
+        width = (AHASH_SIZE * AHASH_SIZE + 3) // 4
+        return f"ahash:{bits:0{width}x}"
+    except Exception:
+        return None
+
+
+def _ahash_bits(key: str) -> int | None:
+    if not isinstance(key, str) or not key.startswith("ahash:"):
+        return None
+    try:
+        return int(key[6:], 16)
+    except ValueError:
+        return None
+
+
+def ahash_distance(a: str, b: str) -> int | None:
+    x, y = _ahash_bits(a), _ahash_bits(b)
+    if x is None or y is None:
+        return None
+    return (x ^ y).bit_count()
+
+
+def is_known_ahash(ahash_key: str, posted_ids: set, max_dist: int = AHASH_MAX_DISTANCE) -> bool:
+    if ahash_key in posted_ids:
+        return True
+    for existing in posted_ids:
+        dist = ahash_distance(ahash_key, existing)
+        if dist is not None and dist <= max_dist:
+            return True
+    return False
 
 
 def redgifs_id_from_url(url: str) -> str:
@@ -528,12 +579,16 @@ def send_media(
             print(f"Pominięto niedostępne media: {url[:120]}")
             continue
         hash_key = media_hash_key(data)
-        if hash_key in posted_ids:
-            if url_key:
-                mark_posted([url_key], posted_ids, posted_history)
+        ahash_key = image_ahash_key(data)
+        if hash_key in posted_ids or (ahash_key and is_known_ahash(ahash_key, posted_ids)):
+            extras = [k for k in (url_key, hash_key, ahash_key) if k]
+            mark_posted(extras, posted_ids, posted_history)
+            print(f"Pominięto duplikat obrazu/pliku: {(ahash_key or hash_key)[:48]}…")
             continue
         attachments.append(media_file(url, data, f"{name_prefix}_{i + 1}"))
         new_keys.append(hash_key)
+        if ahash_key:
+            new_keys.append(ahash_key)
         if url_key:
             new_keys.append(url_key)
 

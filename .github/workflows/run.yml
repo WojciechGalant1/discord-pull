@@ -51,13 +51,15 @@ jobs:
             git reset --hard origin/main
             python - <<'EOF'
           import json
+          from bot import trim_posted_history, MAX_HISTORY
           def load(path):
               try:
                   with open(path, encoding="utf-8") as f:
                       return json.load(f)
               except Exception:
                   return []
-          merged = list(dict.fromkeys(load("posted.json") + load("/tmp/posted.json")))[-3000:]
+          # NIE ucinać ślepo do 3000 — chronimy url/sha256/ahash/redgifs
+          merged = trim_posted_history(load("posted.json") + load("/tmp/posted.json"), MAX_HISTORY)
           with open("posted.json", "w", encoding="utf-8") as f:
               json.dump(merged, f)
           EOF

@@ -7,7 +7,7 @@ Bot wysyła filmy i obrazki z subredditów, profili użytkowników Reddita i nis
 
 Każde uruchomienie obsługuje 5 kolejnych źródeł, a następne bierze kolejne, w pętli. Z subredditów brane są najlepsze posty dnia (`top/?t=day`), od użytkowników posty z ostatnich 24 godzin, z RedGifs filmy z niszy w kolejności `?order=hot`. Gdy nie ma nic nowego, bot wysyła jeden starszy, jeszcze niewysłany post.
 
-**Deduplikacja** (globalna, działa też gdy kilka źródeł trafia na ten sam kanał): ID posta / crossposta, znormalizowany URL mediów (`preview.redd.it` ≡ `i.redd.it`), ID RedGifs oraz **SHA-256 bajtów pliku** po pobraniu. Ten sam obraz/wideo pod innym linkiem nie wraca. Historia w `posted.json` przy przycinaniu najpierw chroni klucze `url:` / `sha256:` / `redgifs:`.
+**Deduplikacja** (globalna, działa też gdy kilka źródeł trafia na ten sam kanał): ID posta / crossposta, znormalizowany URL mediów (`preview.redd.it` ≡ `i.redd.it`), ID RedGifs, **SHA-256** bajtów pliku oraz **average-hash (ahash)** obrazów — ten sam kadr po reuploadzie / innej kompresji też jest pomijany. Historia w `posted.json` przy przycinaniu chroni klucze `url:` / `sha256:` / `ahash:` / `redgifs:`.
 
 ### Jednorazowe czyszczenie kanałów
 
