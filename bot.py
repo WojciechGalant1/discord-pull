@@ -1,3 +1,4 @@
+import hashlib
 import html
 import io
 import json
@@ -13,7 +14,9 @@ STATE_FILE = "posted.json"
 ROTATION_FILE = "rotation.json"
 SCHEDULE_FILE = "schedule.json"
 SOURCES_FILE = "sources.json"
-MAX_HISTORY = 6000  # Każdy wysłany post zajmuje 1–3 wpisy (ID posta, ID oryginału, adres mediów)
+# ID posta + url/redgifs/sha256; przycinanie chroni klucze mediów (patrz trim_posted_history)
+MAX_HISTORY = 15000
+MEDIA_KEY_PREFIXES = ("url:", "sha256:", "redgifs:")
 SOURCES_PER_RUN = 5  # Ile kolejnych źródeł z kolejki obsłużyć w jednym przebiegu
 TOP_DAY_LIMIT = 5  # Ile najlepszych postów z TOP dnia (top/?t=day) sprawdzać w każdym przebiegu
 MAX_UPLOAD_BYTES = int(9.5 * 1024 * 1024)  # Bezpieczny limit załącznika na serwerze bez boostów (10 MiB)
@@ -119,9 +122,21 @@ def load_posted_history():
     return items, set(items)
 
 
+def trim_posted_history(history_list, limit: int = MAX_HISTORY) -> list:
+    """Przy nadmiarze wyrzuca najpierw gołe ID postów; url/sha256/redgifs zostają dłużej."""
+    items = list(dict.fromkeys(history_list))
+    if len(items) <= limit:
+        return items
+    media = [k for k in items if isinstance(k, str) and k.startswith(MEDIA_KEY_PREFIXES)]
+    other = [k for k in items if not (isinstance(k, str) and k.startswith(MEDIA_KEY_PREFIXES))]
+    media_budget = min(len(media), max(limit // 2, limit - len(other)))
+    other_budget = limit - media_budget
+    return other[-other_budget:] + media[-media_budget:]
+
+
 def save_posted_history(history_list):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(history_list[-MAX_HISTORY:], f)
+        json.dump(trim_posted_history(history_list), f)
 
 
 def state_is_from_other_repo() -> bool:
@@ -212,7 +227,17 @@ def normalized_media_url(url: str) -> str:
     path = parsed.path.rstrip("/")
     if not host or not path:
         return ""
+    # Ten sam plik bywa serwowany z preview.* i i.redd.it
+    if host in ("preview.redd.it", "external-preview.redd.it", "i.redd.it"):
+        host = "i.redd.it"
+    if host in ("i.imgur.com", "imgur.com") and path.lower().endswith(".gifv"):
+        path = path[:-5] + ".mp4"
     return f"{host}{path}"
+
+
+def media_hash_key(data: bytes) -> str:
+    """Klucz dokładnej treści pliku — ten sam obraz/wideo pod innym URL-em ma ten sam hash."""
+    return f"sha256:{hashlib.sha256(data).hexdigest()}"
 
 
 def redgifs_id_from_url(url: str) -> str:
@@ -484,15 +509,38 @@ def post_with_links(channel_id: str, header: str, links: list[str]) -> bool:
     return ok
 
 
-def send_media(channel_id: str, header: str, urls: list[str], name_prefix: str) -> bool:
-    """Wysyła media jako załączniki (bez widocznych linków); pliki, których nie da się pobrać, idą jako same linki."""
-    attachments, links = [], []
+def send_media(
+    channel_id: str,
+    header: str,
+    urls: list[str],
+    name_prefix: str,
+    posted_ids: set,
+    posted_history: list,
+) -> bool:
+    """Wysyła nowe media wyłącznie jako załączniki (bez fallbacku do surowego linku Reddit)."""
+    attachments, new_keys = [], []
     for i, url in enumerate(urls):
+        media_key = normalized_media_url(url)
+        url_key = f"url:{media_key}" if media_key else ""
+        if url_key and url_key in posted_ids:
+            continue
         data = download_file_within_limit(url)
-        if data:
-            attachments.append(media_file(url, data, f"{name_prefix}_{i + 1}"))
-        else:
-            links.append(url)
+        if not data:
+            # Nie wrzucaj martwego / niedostępnego i.redd.it jako samego linku
+            print(f"Pominięto niedostępne media: {url[:120]}")
+            continue
+        hash_key = media_hash_key(data)
+        if hash_key in posted_ids:
+            if url_key:
+                mark_posted([url_key], posted_ids, posted_history)
+            continue
+        attachments.append(media_file(url, data, f"{name_prefix}_{i + 1}"))
+        new_keys.append(hash_key)
+        if url_key:
+            new_keys.append(url_key)
+
+    if not attachments:
+        return False
 
     batches, current, size = [], [], 0
     for file in attachments:
@@ -504,24 +552,44 @@ def send_media(channel_id: str, header: str, urls: list[str], name_prefix: str) 
     if current:
         batches.append(current)
 
-    if not batches:
-        return post_with_links(channel_id, header, links)
-
     ok = False
     for idx, batch in enumerate(batches):
         ok = post_to_discord(channel_id, header if idx == 0 else "", files=batch, embeds=False) or ok
         time.sleep(1)
-    return post_with_links(channel_id, "", links) or ok
+
+    if ok:
+        mark_posted(new_keys, posted_ids, posted_history)
+    return ok
 
 
-def send_redgifs(channel_id: str, gif_id: str, header: str, urls: dict | None = None) -> bool:
+def send_redgifs(
+    channel_id: str,
+    gif_id: str,
+    header: str,
+    posted_ids: set,
+    posted_history: list,
+    urls: dict | None = None,
+) -> bool:
+    gif_key = f"redgifs:{gif_id}"
+    if gif_key in posted_ids:
+        return False
+
     video_bytes = resolve_redgifs_mp4(gif_id, urls)
-    if video_bytes:
-        return post_to_discord(channel_id, header, files=[(f"{gif_id}.mp4", video_bytes, "video/mp4")], embeds=False)
-    return post_with_links(channel_id, header, [f"https://www.redgifs.com/watch/{gif_id}"])
+    if not video_bytes:
+        print(f"Pominięto RedGifs bez pliku mp4: {gif_id}")
+        return False
+
+    hash_key = media_hash_key(video_bytes)
+    if hash_key in posted_ids:
+        mark_posted([gif_key], posted_ids, posted_history)
+        return False
+    ok = post_to_discord(channel_id, header, files=[(f"{gif_id}.mp4", video_bytes, "video/mp4")], embeds=False)
+    if ok:
+        mark_posted([gif_key, hash_key], posted_ids, posted_history)
+    return ok
 
 
-def send_post(channel_id: str, post_data: dict) -> bool:
+def send_post(channel_id: str, post_data: dict, posted_ids: set, posted_history: list) -> bool:
     title = html.unescape((post_data.get("title") or "").strip())
     if len(title) > 250:
         title = title[:247] + "..."
@@ -538,37 +606,41 @@ def send_post(channel_id: str, post_data: dict) -> bool:
         gallery_urls = extract_gallery_urls(source)
         if not gallery_urls:
             return False
-        return send_media(channel_id, header, gallery_urls, post_id)
+        return send_media(channel_id, header, gallery_urls, post_id, posted_ids, posted_history)
 
     # 2. Bezpośredni obrazek / GIF (i.redd.it, imgur itp.)
     if path_lower.endswith((".jpg", ".jpeg", ".png", ".gif", ".webp")):
-        return send_media(channel_id, header, [raw_url], post_id)
+        return send_media(channel_id, header, [raw_url], post_id, posted_ids, posted_history)
 
     if path_lower.endswith(".gifv"):
-        return send_media(channel_id, header, [raw_url[:-5] + ".mp4"], post_id)
+        return send_media(channel_id, header, [raw_url[:-5] + ".mp4"], post_id, posted_ids, posted_history)
 
-    # 3. RedGifs -> spróbuj wrzucić natywny plik .mp4 (z dźwiękiem), fallback do czystego linku watch
+    # 3. RedGifs -> tylko natywny .mp4 (bez gołego linku watch)
     if "redgifs.com/" in raw_url.lower():
-        return send_redgifs(channel_id, redgifs_id_from_url(raw_url), header)
+        return send_redgifs(channel_id, redgifs_id_from_url(raw_url), header, posted_ids, posted_history)
 
     # 4. Natywne wideo Reddita (v.redd.it)
     if source.get("is_video") or "v.redd.it/" in raw_url.lower():
         rv = ((source.get("secure_media") or source.get("media") or {}).get("reddit_video")) or {}
         fallback_url = html.unescape(rv.get("fallback_url") or "")
         if fallback_url:
-            return send_media(channel_id, header, [fallback_url], post_id)
+            return send_media(channel_id, header, [fallback_url], post_id, posted_ids, posted_history)
+        return False
 
-    # 5. Pozostałe zewnętrzne linki z mediami
-    return post_with_links(channel_id, header, [raw_url])
+    # 5. Inne hosty: tylko jeśli da się pobrać plik (żadnych gołych martwych linków)
+    host = urlparse(raw_url).netloc.lower()
+    if any(x in host for x in ("redd.it", "reddit.com", "imgur.com", "redgifs.com")):
+        return send_media(channel_id, header, [raw_url], post_id, posted_ids, posted_history)
+    return False
 
 
 def send_reddit_posts(channel_id: str, posts: list, posted_ids: set, posted_history: list, label: str, kind: str) -> int:
     sent = 0
     for post in posts:
-        # Ten sam materiał mógł już pójść w tym przebiegu z innego posta (crosspost, ten sam plik)
+        # Ten sam materiał mógł już pójść (crosspost, ten sam URL/plik)
         if is_posted(post, posted_ids):
             continue
-        if send_post(channel_id, post):
+        if send_post(channel_id, post, posted_ids, posted_history):
             mark_posted(post_keys(post), posted_ids, posted_history)
             sent += 1
             print(f"Wysłano {kind} ({post['id']}, score={post.get('score', '?')}) z {label}")
@@ -651,8 +723,7 @@ def process_redgifs_niche(niche: str, channel_id: str, posted_ids: set, posted_h
 
     for gif in to_send:
         header = message_header(html.unescape((gif.get("description") or "").strip())[:250])
-        if send_redgifs(channel_id, gif["id"], header, gif.get("urls")):
-            mark_posted([f"redgifs:{gif['id']}"], posted_ids, posted_history)
+        if send_redgifs(channel_id, gif["id"], header, posted_ids, posted_history, gif.get("urls")):
             print(f"Wysłano film {gif['id']} z niszy RedGifs {niche}")
             time.sleep(1.5)
 

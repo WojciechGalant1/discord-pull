@@ -5,7 +5,21 @@ Bot wysyła filmy i obrazki z subredditów, profili użytkowników Reddita i nis
 - **GitHub Actions** pobiera treści i wysyła je na Discorda,
 - **Cloudflare Worker** uruchamia bota co 10 minut i obsługuje komendy `/add`, `/remove`, `/list`, `/post` i `/when`.
 
-Każde uruchomienie obsługuje 5 kolejnych źródeł, a następne bierze kolejne, w pętli. Z subredditów brane są najlepsze posty dnia (`top/?t=day`), od użytkowników posty z ostatnich 24 godzin, z RedGifs filmy z niszy w kolejności `?order=hot`. Gdy nie ma nic nowego, bot wysyła jeden starszy, jeszcze niewysłany post. Wysłane posty są zapisywane w `posted.json`, więc nic się nie powtarza – także crossposty i ten sam plik wrzucony do kilku subredditów.
+Każde uruchomienie obsługuje 5 kolejnych źródeł, a następne bierze kolejne, w pętli. Z subredditów brane są najlepsze posty dnia (`top/?t=day`), od użytkowników posty z ostatnich 24 godzin, z RedGifs filmy z niszy w kolejności `?order=hot`. Gdy nie ma nic nowego, bot wysyła jeden starszy, jeszcze niewysłany post.
+
+**Deduplikacja** (globalna, działa też gdy kilka źródeł trafia na ten sam kanał): ID posta / crossposta, znormalizowany URL mediów (`preview.redd.it` ≡ `i.redd.it`), ID RedGifs oraz **SHA-256 bajtów pliku** po pobraniu. Ten sam obraz/wideo pod innym linkiem nie wraca. Historia w `posted.json` przy przycinaniu najpierw chroni klucze `url:` / `sha256:` / `redgifs:`.
+
+### Jednorazowe czyszczenie kanałów
+
+`cleanup_channels.py` skanuje wiadomości bota na kanałach z `sources.json`, zgłasza (lub usuwa) powtórki plików oraz martwe linki Reddit/RedGifs.
+
+```powershell
+$env:DISCORD_TOKEN = "TOKEN"
+python cleanup_channels.py              # dry-run
+python cleanup_channels.py --apply      # usuwa
+```
+
+Albo Actions → **Cleanup duplicate / dead posts** (input `apply` = `apply` żeby kasować).
 
 ## Komendy
 

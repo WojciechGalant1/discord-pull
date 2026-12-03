@@ -1,0 +1,42 @@
+name: Cleanup duplicate / dead posts
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: 'Set to "apply" to delete; anything else = dry-run'
+        required: true
+        default: "dry-run"
+      max:
+        description: "Max bot messages per channel"
+        required: false
+        default: "400"
+
+concurrency:
+  group: discord-pull-cleanup
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install
+        run: pip install -r requirements.txt
+      - name: Run cleanup
+        env:
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+        run: |
+          if [ "${{ inputs.apply }}" = "apply" ]; then
+            python cleanup_channels.py --apply --max ${{ inputs.max }}
+          else
+            python cleanup_channels.py --max ${{ inputs.max }}
+          fi
