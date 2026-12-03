@@ -25,6 +25,12 @@ jobs:
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
+      # Queued runs keep the SHA from dispatch time; after concurrency wait that SHA is stale
+      # and would re-process the same rotation window (duplicate posts). Always sync first.
+      - name: Sync to latest main
+        run: |
+          git fetch origin main
+          git reset --hard origin/main
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'

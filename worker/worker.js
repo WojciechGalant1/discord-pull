@@ -47,7 +47,7 @@ export default {
 
   async scheduled(event, env, ctx) {
     const minutes = Number(event.cron.match(/^\*\/(\d+)\s/)?.[1]) || DEFAULT_INTERVAL_MINUTES;
-    ctx.waitUntil(dispatchWorkflow(env, { interval_minutes: String(minutes) }));
+    ctx.waitUntil(dispatchScheduled(env, minutes));
   },
 };
 
@@ -173,6 +173,27 @@ async function dispatchWorkflow(env, inputs) {
   if (!res.ok) {
     throw new Error(`could not start the bot (GitHub HTTP ${res.status})`);
   }
+}
+
+/** Cron czasem odpala się podwójnie; nie dokładaj kolejki, gdy Feed już leci lub czeka. */
+async function feedAlreadyBusy(env) {
+  const res = await github(
+    env,
+    "actions/workflows/run.yml/runs?per_page=5&event=workflow_dispatch",
+  );
+  if (!res.ok) {
+    return false;
+  }
+  const runs = (await res.json()).workflow_runs || [];
+  return runs.some((run) => run.status === "queued" || run.status === "in_progress" || run.status === "waiting" || run.status === "pending");
+}
+
+async function dispatchScheduled(env, minutes) {
+  if (await feedAlreadyBusy(env)) {
+    console.log("skip cron dispatch: feed workflow already queued/running");
+    return;
+  }
+  await dispatchWorkflow(env, { interval_minutes: String(minutes) });
 }
 
 // ---------- Źródła ----------

@@ -474,16 +474,20 @@ def fetch_redgifs_niche(niche: str, order: str = "hot", page: int = 1):
     return gifs, data.get("pages") or 1
 
 
+def _redgifs_key(gif: dict) -> str:
+    return f"redgifs:{(gif.get('id') or '').strip().lower()}"
+
+
 def fetch_redgifs_top_unseen(niche: str, posted_ids: set) -> list:
     # Pierwsza strona najpopularniejszych (?order=top), a gdy wszystko z niej było, losowa dalsza strona
     gifs, pages = fetch_redgifs_niche(niche, "top", 1)
     if not gifs:
         return []
-    unseen = [g for g in gifs if f"redgifs:{g['id']}" not in posted_ids]
+    unseen = [g for g in gifs if _redgifs_key(g) not in posted_ids]
     if unseen or pages < 2:
         return unseen
     gifs, _ = fetch_redgifs_niche(niche, "top", random.randint(2, min(pages, REDGIFS_TOP_MAX_PAGE)))
-    return [g for g in gifs or [] if f"redgifs:{g['id']}" not in posted_ids]
+    return [g for g in gifs or [] if _redgifs_key(g) not in posted_ids]
 
 
 def resolve_redgifs_mp4(gif_id: str, urls: dict | None = None) -> bytes | None:
@@ -623,6 +627,9 @@ def send_redgifs(
     posted_history: list,
     urls: dict | None = None,
 ) -> bool:
+    gif_id = (gif_id or "").strip().lower()
+    if not gif_id:
+        return False
     gif_key = f"redgifs:{gif_id}"
     if gif_key in posted_ids:
         return False
@@ -636,9 +643,11 @@ def send_redgifs(
     if hash_key in posted_ids:
         mark_posted([gif_key], posted_ids, posted_history)
         return False
+    # Zaznacz przed uploadem — przy kolejnym runie (nawet zanim push dojdzie) ten sam proces nie wyśle 2×
+    mark_posted([gif_key, hash_key], posted_ids, posted_history)
     ok = post_to_discord(channel_id, header, files=[(f"{gif_id}.mp4", video_bytes, "video/mp4")], embeds=False)
-    if ok:
-        mark_posted([gif_key, hash_key], posted_ids, posted_history)
+    if not ok:
+        print(f"Upload RedGifs nieudany (zostawiam w historii, żeby nie spamować): {gif_id}")
     return ok
 
 
@@ -757,28 +766,25 @@ def process_redgifs_niche(niche: str, channel_id: str, posted_ids: set, posted_h
         print(f"Nie udało się pobrać filmów z niszy RedGifs {niche}")
         return
 
-    # ID z RedGifs są zapisywane z prefiksem, żeby nie mieszały się z ID postów z Reddita
-    unseen = [g for g in gifs if f"redgifs:{g['id']}" not in posted_ids]
-
-    # Najpierw najwyżej w "hot"; potem losowy niewysłany z dalszej części "hot"; na końcu fallback z najpopularniejszych
-    hot = [g for g in gifs[:TOP_DAY_LIMIT] if f"redgifs:{g['id']}" not in posted_ids]
+    # Jedna wiadomość na wizytę niszy (jak Reddit fallback) — mniej duplikatów przy podwójnym cronie
+    unseen = [g for g in gifs if _redgifs_key(g) not in posted_ids]
+    hot = [g for g in gifs[:TOP_DAY_LIMIT] if _redgifs_key(g) not in posted_ids]
     if hot:
-        to_send = list(reversed(hot))
+        gif = hot[0]
     elif unseen:
-        to_send = [random.choice(unseen)]
+        gif = random.choice(unseen)
     else:
         top_unseen = fetch_redgifs_top_unseen(niche, posted_ids)
         if not top_unseen:
             print(f"Brak nowych filmów w niszy RedGifs {niche}, także wśród najpopularniejszych")
             return
-        to_send = [random.choice(top_unseen)]
+        gif = random.choice(top_unseen)
         print(f"Brak nowych filmów w \"hot\" – wysyłam film z najpopularniejszych (fallback) w niszy {niche}")
 
-    for gif in to_send:
-        header = message_header(html.unescape((gif.get("description") or "").strip())[:250])
-        if send_redgifs(channel_id, gif["id"], header, posted_ids, posted_history, gif.get("urls")):
-            print(f"Wysłano film {gif['id']} z niszy RedGifs {niche}")
-            time.sleep(1.5)
+    header = message_header(html.unescape((gif.get("description") or "").strip())[:250])
+    if send_redgifs(channel_id, gif["id"], header, posted_ids, posted_history, gif.get("urls")):
+        print(f"Wysłano film {gif['id']} z niszy RedGifs {niche}")
+        time.sleep(1.5)
 
 
 PROCESSORS = {"reddit": process_subreddit, "user": process_user, "redgifs": process_redgifs_niche}
