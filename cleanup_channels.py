@@ -196,15 +196,11 @@ def fingerprint_message(msg: dict) -> set[str]:
 def is_duplicate_fingerprint(fps: set[str], seen_keys: set[str]) -> bool:
     if fps & seen_keys:
         return True
-    for key in fps:
-        if key.startswith(("dhash:", "ahash:")) and is_known_dhash(key, seen_keys):
-            return True
-        if key.startswith("vhash:"):
-            if key in seen_keys:
-                return True
-            for part in key[6:].split("."):
-                if part and is_known_dhash(f"dhash:{part}", seen_keys):
-                    return True
+    from bot import perceptual_keys_known
+
+    # Wideo / obrazy: ta sama konserwatywna reguła co w bot.py (wideo ≠ 1 klatka)
+    if perceptual_keys_known(sorted(fps), seen_keys):
+        return True
     return False
 
 

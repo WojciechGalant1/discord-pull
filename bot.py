@@ -20,8 +20,11 @@ MEDIA_KEY_PREFIXES = ("url:", "sha256:", "dhash:", "ahash:", "vhash:", "redgifs:
 # Difference-hash obrazów (16×16 → 256 bit). Lepszy niż ahash przy lekkim kadrowaniu.
 DHASH_SIZE = 16
 DHASH_MAX_DISTANCE = 10
-# Klatki wideo (udział w długości) → te same dhash co obrazy; wymaga ffmpeg.
+# Klatki wideo (udział w długości) → dhash; wymaga ffmpeg.
+# Wideo: NIE wystarczy 1 podobna klatka (FP). Trzeba ≥ VIDEO_MIN_FRAME_MATCHES przy ciaśniejszym progu.
 VIDEO_HASH_POSITIONS = (0.1, 0.5, 0.9)
+VIDEO_DHASH_MAX_DISTANCE = 8
+VIDEO_MIN_FRAME_MATCHES = 2
 SOURCES_PER_RUN = 5  # Ile kolejnych źródeł z kolejki obsłużyć w jednym przebiegu
 TOP_DAY_LIMIT = 5  # Ile najlepszych postów z TOP dnia (top/?t=day) sprawdzać w każdym przebiegu
 MAX_UPLOAD_BYTES = int(9.5 * 1024 * 1024)  # Bezpieczny limit załącznika na serwerze bez boostów (10 MiB)
@@ -552,16 +555,21 @@ def video_perceptual_keys(video_bytes: bytes) -> list[str]:
 
 
 def perceptual_keys_known(keys: list[str], posted_ids: set) -> bool:
+    """Obraz (1 dhash): jak dotychczas. Wideo (≥2 dhash): większość klatek + ciaśniejszy próg."""
+    frames = [k for k in keys if isinstance(k, str) and k.startswith("dhash:")]
     for key in keys:
-        if key.startswith("dhash:") and is_known_dhash(key, posted_ids):
+        if isinstance(key, str) and key.startswith("vhash:") and key in posted_ids:
             return True
-        if key.startswith("vhash:") and key in posted_ids:
-            return True
-        if key.startswith("vhash:"):
-            for part in key[6:].split("."):
-                if part and is_known_dhash(f"dhash:{part}", posted_ids):
-                    return True
-    return False
+
+    if len(frames) >= 2:
+        matched = sum(
+            1 for k in frames if is_known_dhash(k, posted_ids, VIDEO_DHASH_MAX_DISTANCE)
+        )
+        need = min(VIDEO_MIN_FRAME_MATCHES, len(frames))
+        return matched >= need
+
+    # Pojedynczy obraz
+    return any(is_known_dhash(k, posted_ids) for k in frames)
 
 
 def is_known_video_perceptual(video_bytes: bytes, posted_ids: set) -> bool:
