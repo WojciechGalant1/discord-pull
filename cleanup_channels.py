@@ -1,8 +1,8 @@
 """
 Jednorazowe czyszczenie kanałów discord-pull:
-  - usuwa powtórki tego samego obrazu/wideo (SHA-256, ahash perceptualny lub URL)
+  - usuwa powtórki tego samego obrazu/wideo (SHA-256, dHash/vhash lub URL)
   - usuwa wiadomości z martwymi linkami Reddit / i.redd.it / v.redd.it / redgifs
-  - opcjonalnie --seed-posted: dopisuje sha256/ahash/url do posted.json (bez usuwania)
+  - opcjonalnie --seed-posted: dopisuje sha256/dhash/vhash/url do historii (bez usuwania)
 
 Domyślnie dry-run. Usuwanie:  python cleanup_channels.py --apply
 Zakres: wszystkie channel_id z sources.json (wiadomości feed-bot / podanego autora).
@@ -31,8 +31,8 @@ import requests
 from bot import (
     SOURCES_FILE,
     STATE_FILE,
-    image_ahash_key,
-    is_known_ahash,
+    image_dhash_key,
+    is_known_dhash,
     load_sources,
     media_hash_key,
     normalized_media_url,
@@ -40,6 +40,7 @@ from bot import (
     redgifs_id_from_url,
     trim_posted_history,
     use_remote_state,
+    video_perceptual_keys,
 )
 
 # Autor postów feeda (discord-pull); cleanup często leci innym botem z Manage Messages
@@ -160,7 +161,7 @@ def download_bytes(url: str, max_bytes: int = 9_500_000) -> bytes | None:
 
 
 def fingerprint_message(msg: dict) -> set[str]:
-    """Klucze dedupu dla wiadomości (sha256 + ahash + znormalizowane URL)."""
+    """Klucze dedupu dla wiadomości (sha256 + dhash/vhash + znormalizowane URL)."""
     keys: set[str] = set()
     for att in msg.get("attachments") or []:
         url = att.get("url") or att.get("proxy_url")
@@ -169,9 +170,14 @@ def fingerprint_message(msg: dict) -> set[str]:
         data = download_bytes(url)
         if data:
             keys.add(media_hash_key(data))
-            ahash = image_ahash_key(data)
-            if ahash:
-                keys.add(ahash)
+            ctype = (att.get("content_type") or "").lower()
+            name = (att.get("filename") or url).lower()
+            if "video" in ctype or name.endswith((".mp4", ".mov", ".webm")):
+                keys.update(video_perceptual_keys(data))
+            else:
+                dhash = image_dhash_key(data)
+                if dhash:
+                    keys.add(dhash)
         nk = normalized_media_url(url)
         if nk:
             keys.add(f"url:{nk}")
@@ -191,8 +197,14 @@ def is_duplicate_fingerprint(fps: set[str], seen_keys: set[str]) -> bool:
     if fps & seen_keys:
         return True
     for key in fps:
-        if key.startswith("ahash:") and is_known_ahash(key, seen_keys):
+        if key.startswith(("dhash:", "ahash:")) and is_known_dhash(key, seen_keys):
             return True
+        if key.startswith("vhash:"):
+            if key in seen_keys:
+                return True
+            for part in key[6:].split("."):
+                if part and is_known_dhash(f"dhash:{part}", seen_keys):
+                    return True
     return False
 
 
@@ -378,7 +390,7 @@ def seed_posted(keys: set[str]) -> int:
 def main():
     parser = argparse.ArgumentParser(description="Cleanup duplicate / dead discord-pull messages")
     parser.add_argument("--apply", action="store_true", help="Really delete (default is dry-run)")
-    parser.add_argument("--seed-posted", action="store_true", help="Write sha256/ahash/url keys into posted.json")
+    parser.add_argument("--seed-posted", action="store_true", help="Write sha256/dhash/vhash/url keys into posted history")
     parser.add_argument("--dups-only", action="store_true", help="Skip dead-link checks (faster for seed/dedup)")
     parser.add_argument("--max", type=int, default=400, help="Max feed-bot messages per channel")
     parser.add_argument("--channel", action="append", help="Only these channel IDs (repeatable)")

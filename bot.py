@@ -14,12 +14,14 @@ STATE_FILE = "posted.json"
 ROTATION_FILE = "rotation.json"
 SCHEDULE_FILE = "schedule.json"
 SOURCES_FILE = "sources.json"
-# ID posta + url/redgifs/sha256/ahash; przycinanie chroni klucze mediów (patrz trim_posted_history)
+# ID posta + url/redgifs/sha256/dhash/vhash; przycinanie chroni klucze mediów (patrz trim_posted_history)
 MAX_HISTORY = 20000
-MEDIA_KEY_PREFIXES = ("url:", "sha256:", "ahash:", "redgifs:")
-# Average-hash obrazów (16x16 → 256 bit). Reupload z inną kompresją ≈ dystans 0–5.
-AHASH_SIZE = 16
-AHASH_MAX_DISTANCE = 8
+MEDIA_KEY_PREFIXES = ("url:", "sha256:", "dhash:", "ahash:", "vhash:", "redgifs:")
+# Difference-hash obrazów (16×16 → 256 bit). Lepszy niż ahash przy lekkim kadrowaniu.
+DHASH_SIZE = 16
+DHASH_MAX_DISTANCE = 10
+# Klatki wideo (udział w długości) → te same dhash co obrazy; wymaga ffmpeg.
+VIDEO_HASH_POSITIONS = (0.1, 0.5, 0.9)
 SOURCES_PER_RUN = 5  # Ile kolejnych źródeł z kolejki obsłużyć w jednym przebiegu
 TOP_DAY_LIMIT = 5  # Ile najlepszych postów z TOP dnia (top/?t=day) sprawdzać w każdym przebiegu
 MAX_UPLOAD_BYTES = int(9.5 * 1024 * 1024)  # Bezpieczny limit załącznika na serwerze bez boostów (10 MiB)
@@ -38,6 +40,28 @@ MEDIA_TYPES = {
 }
 ROLE_ID = ""  # Pusty tekst wyłącza oznaczanie roli w postach
 SOURCE_PREFIXES = {"reddit": "r/", "user": "u/", "redgifs": "redgifs/"}
+
+def _load_dev_vars():
+    """Wczytaj lokalne .dev.vars do os.environ (nie nadpisuje już ustawionych zmiennych)."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".dev.vars")
+    if not os.path.isfile(path):
+        return
+    try:
+        with open(path, encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                key = key.strip()
+                value = value.strip().strip('"').strip("'")
+                if key and key not in os.environ:
+                    os.environ[key] = value
+    except OSError:
+        pass
+
+
+_load_dev_vars()
 
 DISCORD_API = "https://discord.com/api/v10"
 DISCORD_TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
@@ -198,7 +222,7 @@ def load_posted_history():
 
 
 def trim_posted_history(history_list, limit: int = MAX_HISTORY) -> list:
-    """Przy nadmiarze wyrzuca najpierw gołe ID postów; url/sha256/ahash/redgifs zostają dłużej."""
+    """Limit ilościowy (bez TTL): najpierw wyrzuca gołe ID postów; klucze mediów zostają dłużej."""
     items = list(dict.fromkeys(history_list))
     if len(items) <= limit:
         return items
@@ -354,8 +378,8 @@ def media_hash_key(data: bytes) -> str:
     return f"sha256:{hashlib.sha256(data).hexdigest()}"
 
 
-def image_ahash_key(data: bytes) -> str | None:
-    """Perceptual average-hash — ten sam obraz po reuploadzie / innej kompresji."""
+def image_dhash_key(data: bytes) -> str | None:
+    """Perceptual difference-hash — ten sam obraz po reuploadzie / lekkim kadrze / innej kompresji."""
     try:
         from PIL import Image
     except ImportError:
@@ -363,43 +387,185 @@ def image_ahash_key(data: bytes) -> str | None:
     try:
         img = Image.open(io.BytesIO(data))
         img.load()
-        img = img.convert("L").resize((AHASH_SIZE, AHASH_SIZE), Image.Resampling.LANCZOS)
+        # (size+1) × size: porównanie sąsiednich pikseli w poziomie
+        img = img.convert("L").resize((DHASH_SIZE + 1, DHASH_SIZE), Image.Resampling.LANCZOS)
         pixels = list(img.getdata())
-        avg = sum(pixels) / len(pixels)
         bits = 0
-        for i, p in enumerate(pixels):
-            if p >= avg:
-                bits |= 1 << i
-        width = (AHASH_SIZE * AHASH_SIZE + 3) // 4
-        return f"ahash:{bits:0{width}x}"
+        bit_i = 0
+        for y in range(DHASH_SIZE):
+            row = y * (DHASH_SIZE + 1)
+            for x in range(DHASH_SIZE):
+                if pixels[row + x] > pixels[row + x + 1]:
+                    bits |= 1 << bit_i
+                bit_i += 1
+        width = (DHASH_SIZE * DHASH_SIZE + 3) // 4
+        return f"dhash:{bits:0{width}x}"
     except Exception:
         return None
 
 
-def _ahash_bits(key: str) -> int | None:
-    if not isinstance(key, str) or not key.startswith("ahash:"):
-        return None
-    try:
-        return int(key[6:], 16)
-    except ValueError:
-        return None
+# Alias dla cleanup / starych importów
+def image_ahash_key(data: bytes) -> str | None:
+    return image_dhash_key(data)
 
 
-def ahash_distance(a: str, b: str) -> int | None:
-    x, y = _ahash_bits(a), _ahash_bits(b)
+def _dhash_bits(key: str) -> int | None:
+    if not isinstance(key, str):
+        return None
+    for prefix in ("dhash:", "ahash:"):
+        if key.startswith(prefix):
+            try:
+                return int(key[len(prefix) :], 16)
+            except ValueError:
+                return None
+    return None
+
+
+def dhash_distance(a: str, b: str) -> int | None:
+    x, y = _dhash_bits(a), _dhash_bits(b)
     if x is None or y is None:
         return None
     return (x ^ y).bit_count()
 
 
-def is_known_ahash(ahash_key: str, posted_ids: set, max_dist: int = AHASH_MAX_DISTANCE) -> bool:
-    if ahash_key in posted_ids:
+def is_known_dhash(dhash_key: str, posted_ids: set, max_dist: int = DHASH_MAX_DISTANCE) -> bool:
+    if dhash_key in posted_ids:
         return True
     for existing in posted_ids:
-        dist = ahash_distance(ahash_key, existing)
-        if dist is not None and dist <= max_dist:
-            return True
+        if not isinstance(existing, str):
+            continue
+        if existing.startswith(("dhash:", "ahash:")):
+            dist = dhash_distance(dhash_key, existing)
+            if dist is not None and dist <= max_dist:
+                return True
+        # vhash:hex.hex.hex — porównaj składowe
+        if existing.startswith("vhash:"):
+            for part in existing[6:].split("."):
+                if not part:
+                    continue
+                dist = dhash_distance(dhash_key, f"dhash:{part}")
+                if dist is not None and dist <= max_dist:
+                    return True
     return False
+
+
+def is_known_ahash(ahash_key: str, posted_ids: set, max_dist: int = DHASH_MAX_DISTANCE) -> bool:
+    return is_known_dhash(ahash_key, posted_ids, max_dist)
+
+
+def _ffmpeg_bin() -> str | None:
+    import shutil
+
+    return shutil.which("ffmpeg")
+
+
+def _ffprobe_bin() -> str | None:
+    import shutil
+
+    return shutil.which("ffprobe")
+
+
+def _video_duration_seconds(path: str) -> float | None:
+    probe = _ffprobe_bin()
+    if not probe:
+        return None
+    try:
+        import subprocess
+
+        out = subprocess.check_output(
+            [
+                probe,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                path,
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+        )
+        return float(out.decode().strip())
+    except Exception:
+        return None
+
+
+def extract_video_frame_pngs(video_bytes: bytes, positions: tuple[float, ...] = VIDEO_HASH_POSITIONS) -> list[bytes]:
+    """Wyciąga klatki PNG przez ffmpeg; pusta lista gdy brak ffmpeg / błąd."""
+    ffmpeg = _ffmpeg_bin()
+    if not ffmpeg or not video_bytes:
+        return []
+    import subprocess
+    import tempfile
+
+    frames: list[bytes] = []
+    with tempfile.TemporaryDirectory(prefix="discord-pull-vhash-") as tmp:
+        src = os.path.join(tmp, "in.mp4")
+        with open(src, "wb") as f:
+            f.write(video_bytes)
+        duration = _video_duration_seconds(src) or 0.0
+        for i, pos in enumerate(positions):
+            # Bez znanej długości: stałe offsety w sekundach
+            seek = max(0.0, duration * pos) if duration > 0.5 else float(i)
+            out = os.path.join(tmp, f"f{i}.png")
+            try:
+                subprocess.run(
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-ss",
+                        f"{seek:.3f}",
+                        "-i",
+                        src,
+                        "-frames:v",
+                        "1",
+                        "-f",
+                        "image2",
+                        out,
+                    ],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=45,
+                )
+                with open(out, "rb") as fh:
+                    frames.append(fh.read())
+            except Exception:
+                continue
+    return frames
+
+
+def video_perceptual_keys(video_bytes: bytes) -> list[str]:
+    """Klucze dhash klatek + łączony vhash (gdy ffmpeg dostępny)."""
+    keys: list[str] = []
+    parts: list[str] = []
+    for png in extract_video_frame_pngs(video_bytes):
+        dk = image_dhash_key(png)
+        if not dk:
+            continue
+        keys.append(dk)
+        parts.append(dk[6:])
+    if len(parts) >= 2:
+        keys.append("vhash:" + ".".join(parts))
+    return keys
+
+
+def perceptual_keys_known(keys: list[str], posted_ids: set) -> bool:
+    for key in keys:
+        if key.startswith("dhash:") and is_known_dhash(key, posted_ids):
+            return True
+        if key.startswith("vhash:") and key in posted_ids:
+            return True
+        if key.startswith("vhash:"):
+            for part in key[6:].split("."):
+                if part and is_known_dhash(f"dhash:{part}", posted_ids):
+                    return True
+    return False
+
+
+def is_known_video_perceptual(video_bytes: bytes, posted_ids: set) -> bool:
+    return perceptual_keys_known(video_perceptual_keys(video_bytes), posted_ids)
 
 
 def redgifs_id_from_url(url: str) -> str:
@@ -694,16 +860,27 @@ def send_media(
             print(f"Pominięto niedostępne media: {url[:120]}")
             continue
         hash_key = media_hash_key(data)
-        ahash_key = image_ahash_key(data)
-        if hash_key in posted_ids or (ahash_key and is_known_ahash(ahash_key, posted_ids)):
-            extras = [k for k in (url_key, hash_key, ahash_key) if k]
+        path_lower = urlparse(url).path.lower()
+        perceptual_keys: list[str] = []
+        if path_lower.endswith((".mp4", ".mov", ".webm", ".gifv")) or (
+            len(data) > 32 and data[4:8] == b"ftyp"
+        ):
+            perceptual_keys = video_perceptual_keys(data)
+            known = hash_key in posted_ids or perceptual_keys_known(perceptual_keys, posted_ids)
+        else:
+            dhash_key = image_dhash_key(data)
+            if dhash_key:
+                perceptual_keys = [dhash_key]
+            known = hash_key in posted_ids or (dhash_key is not None and is_known_dhash(dhash_key, posted_ids))
+        if known:
+            extras = [k for k in (url_key, hash_key, *perceptual_keys) if k]
             mark_posted(extras, posted_ids, posted_history)
-            print(f"Pominięto duplikat obrazu/pliku: {(ahash_key or hash_key)[:48]}…")
+            label = (perceptual_keys[0] if perceptual_keys else hash_key)[:48]
+            print(f"Pominięto duplikat obrazu/pliku: {label}…")
             continue
         attachments.append(media_file(url, data, f"{name_prefix}_{i + 1}"))
         new_keys.append(hash_key)
-        if ahash_key:
-            new_keys.append(ahash_key)
+        new_keys.extend(perceptual_keys)
         if url_key:
             new_keys.append(url_key)
 
@@ -751,11 +928,13 @@ def send_redgifs(
         return False
 
     hash_key = media_hash_key(video_bytes)
-    if hash_key in posted_ids:
-        mark_posted([gif_key], posted_ids, posted_history)
+    perceptual_keys = video_perceptual_keys(video_bytes)
+    if hash_key in posted_ids or perceptual_keys_known(perceptual_keys, posted_ids):
+        mark_posted([gif_key, hash_key, *perceptual_keys], posted_ids, posted_history)
+        print(f"Pominięto duplikat wideo RedGifs: {gif_id}")
         return False
-    # Zaznacz przed uploadem — przy kolejnym runie (nawet zanim push dojdzie) ten sam proces nie wyśle 2×
-    mark_posted([gif_key, hash_key], posted_ids, posted_history)
+    # Zaznacz przed uploadem — przy kolejnym runie ten sam proces nie wyśle 2×
+    mark_posted([gif_key, hash_key, *perceptual_keys], posted_ids, posted_history)
     ok = post_to_discord(channel_id, header, files=[(f"{gif_id}.mp4", video_bytes, "video/mp4")], embeds=False)
     if not ok:
         print(f"Upload RedGifs nieudany (zostawiam w historii, żeby nie spamować): {gif_id}")

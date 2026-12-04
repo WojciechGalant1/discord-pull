@@ -9,7 +9,9 @@ Stan **nie jest już commitowany** do gita. Actions czyta/zapisuje go przez `GET
 
 Każde uruchomienie obsługuje 5 kolejnych źródeł, a następne bierze kolejne, w pętli. Z subredditów brane są najlepsze posty dnia (`top/?t=day`), od użytkowników posty z ostatnich 24 godzin, z RedGifs filmy z niszy w kolejności `?order=hot`. Gdy nie ma nic nowego, bot wysyła jeden starszy, jeszcze niewysłany post.
 
-**Deduplikacja** (globalna): ID posta / crossposta, znormalizowany URL mediów, ID RedGifs, **SHA-256** oraz **ahash** obrazów.
+**Deduplikacja** (globalna): ID posta / crossposta, znormalizowany URL mediów, ID RedGifs, **SHA-256** bajtów, **dHash** obrazów (odległość Hamminga ≤ `DHASH_MAX_DISTANCE`) oraz **vhash** filmów (1–3 klatki przez ffmpeg → te same dHash). Stare klucze `ahash:` nadal są uwzględniane przy porównaniu.
+
+**Historia `posted`:** limit ilościowy `MAX_HISTORY` (domyślnie 20 000), **bez TTL**. Przy przycinaniu najpierw wypadają gołe ID postów; dłużej zostają `url:` / `sha256:` / `dhash:` / `vhash:` / `redgifs:`.
 
 ### Jednorazowe czyszczenie kanałów
 
