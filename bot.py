@@ -49,8 +49,58 @@ DISCORD_HEADERS = {
 RUN_INTERVAL_MINUTES = os.environ.get("RUN_INTERVAL_MINUTES", "").strip()
 ONLY_SOURCE = os.environ.get("ONLY_SOURCE", "").strip()
 REPOSITORY = os.environ.get("GITHUB_REPOSITORY", "").strip()
+# Hybryda: stan w Cloudflare D1 przez Worker /state (bez commitów do gita)
+STATE_API_URL = os.environ.get("STATE_API_URL", "").rstrip("/")
+STATE_SECRET = os.environ.get("STATE_SECRET", "").strip()
 
 _REDGIFS_TOKEN = None
+_REMOTE_STATE_CACHE: dict | None = None
+
+
+def use_remote_state() -> bool:
+    return bool(STATE_API_URL and STATE_SECRET)
+
+
+def _state_headers() -> dict:
+    return {
+        "Authorization": f"Bearer {STATE_SECRET}",
+        "Content-Type": "application/json",
+        "User-Agent": "discord-pull-bot",
+    }
+
+
+def fetch_remote_state(force: bool = False) -> dict:
+    global _REMOTE_STATE_CACHE
+    if _REMOTE_STATE_CACHE is not None and not force:
+        return _REMOTE_STATE_CACHE
+    res = requests.get(f"{STATE_API_URL}/state", headers=_state_headers(), timeout=60)
+    res.raise_for_status()
+    data = res.json()
+    if not isinstance(data, dict):
+        raise RuntimeError("Nieprawidłowa odpowiedź /state")
+    _REMOTE_STATE_CACHE = data
+    return data
+
+
+def push_remote_state(*, posted=None, rotation=None, schedule=None, sources=None, repository=None):
+    global _REMOTE_STATE_CACHE
+    payload = {}
+    if posted is not None:
+        payload["posted"] = posted
+    if rotation is not None:
+        payload["rotation"] = rotation
+    if schedule is not None:
+        payload["schedule"] = schedule
+    if sources is not None:
+        payload["sources"] = sources
+    if repository is not None:
+        payload["repository"] = repository
+    if not payload:
+        return
+    res = requests.put(f"{STATE_API_URL}/state", headers=_state_headers(), json=payload, timeout=90)
+    res.raise_for_status()
+    if _REMOTE_STATE_CACHE is not None:
+        _REMOTE_STATE_CACHE.update(payload)
 
 
 def source_label(kind: str, name: str) -> str:
@@ -83,15 +133,12 @@ def read_json(path: str, default):
         return default
 
 
-def load_sources() -> list:
-    """Lista źródeł zapisywana przez komendy /add i /remove (Cloudflare Worker)."""
-    data = read_json(SOURCES_FILE, {})
-    owner = data.get("repository")
+def _parse_sources_list(raw_sources, owner=None) -> list:
     if REPOSITORY and owner and owner != REPOSITORY:
         print("Lista źródeł pochodzi z innego repozytorium (kopia z szablonu). Dodaj własne źródła komendą /add.")
         return []
     sources = []
-    for item in data.get("sources", []):
+    for item in raw_sources or []:
         if not isinstance(item, dict) or item.get("type") not in SOURCE_PREFIXES:
             continue
         source = (item["type"], str(item.get("name") or ""), str(item.get("channel_id") or ""))
@@ -100,12 +147,23 @@ def load_sources() -> list:
     return sources
 
 
-def save_schedule(sources: list, next_index: int):
-    """Plik, z którego komenda /when wylicza czas następnej wysyłki każdego źródła."""
-    previous = read_json(SCHEDULE_FILE, {}).get("interval_minutes")
+def load_sources() -> list:
+    """Lista źródeł z D1 (/state) albo lokalnego sources.json (dev / cleanup)."""
+    if use_remote_state():
+        data = fetch_remote_state()
+        return _parse_sources_list(data.get("sources"), data.get("repository"))
+    data = read_json(SOURCES_FILE, {})
+    return _parse_sources_list(data.get("sources"), data.get("repository"))
+
+
+def build_schedule(sources: list, next_index: int) -> dict:
+    if use_remote_state():
+        previous = (fetch_remote_state().get("schedule") or {}).get("interval_minutes")
+    else:
+        previous = read_json(SCHEDULE_FILE, {}).get("interval_minutes")
     interval = int(RUN_INTERVAL_MINUTES) if RUN_INTERVAL_MINUTES.isdigit() else previous or 10
     n = len(sources) or 1
-    schedule = {
+    return {
         "last_run": int(time.time()),
         "interval_minutes": interval,
         "sources_per_run": SOURCES_PER_RUN,
@@ -113,19 +171,29 @@ def save_schedule(sources: list, next_index: int):
             {
                 "source": source_label(kind, name),
                 "channel_id": str(channel_id),
-                # 0 = następne w kolejce; /when liczy z tego osobny czas dla każdego źródła
                 "queue_offset": (i - next_index) % n,
                 "runs_ahead": ((i - next_index) % n) // SOURCES_PER_RUN,
             }
             for i, (kind, name, channel_id) in enumerate(sources)
         ],
     }
+
+
+def save_schedule(sources: list, next_index: int):
+    """Harmonogram dla /when — D1 albo lokalny schedule.json."""
+    schedule = build_schedule(sources, next_index)
+    if use_remote_state():
+        push_remote_state(schedule=schedule)
+        return
     with open(SCHEDULE_FILE, "w", encoding="utf-8") as f:
         json.dump(schedule, f)
 
 
 def load_posted_history():
-    items = list(dict.fromkeys(read_json(STATE_FILE, [])))
+    if use_remote_state():
+        items = list(dict.fromkeys(fetch_remote_state().get("posted") or []))
+    else:
+        items = list(dict.fromkeys(read_json(STATE_FILE, [])))
     return items, set(items)
 
 
@@ -142,29 +210,68 @@ def trim_posted_history(history_list, limit: int = MAX_HISTORY) -> list:
 
 
 def save_posted_history(history_list):
+    trimmed = trim_posted_history(history_list)
+    if use_remote_state():
+        push_remote_state(posted=trimmed)
+        return
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(trim_posted_history(history_list), f)
+        json.dump(trimmed, f)
 
 
 def state_is_from_other_repo() -> bool:
     """Stan skopiowany razem z szablonem należy do innego repozytorium i nie może blokować wysyłki."""
     if not REPOSITORY:
         return False
-    owner = read_json(ROTATION_FILE, {}).get("repository")
+    if use_remote_state():
+        owner = fetch_remote_state().get("repository")
+        if owner is None:
+            owner = (fetch_remote_state().get("rotation") or {}).get("repository")
+    else:
+        owner = read_json(ROTATION_FILE, {}).get("repository")
     return bool(owner) and owner != REPOSITORY
 
 
 def load_rotation_index():
-    value = read_json(ROTATION_FILE, {}).get("next_index", 0)
+    if use_remote_state():
+        value = (fetch_remote_state().get("rotation") or {}).get("next_index", 0)
+    else:
+        value = read_json(ROTATION_FILE, {}).get("next_index", 0)
     return value if isinstance(value, int) and value >= 0 else 0
 
 
-def save_rotation_index(index):
+def rotation_payload(index: int) -> dict:
     state = {"next_index": index}
     if REPOSITORY:
         state["repository"] = REPOSITORY
+    return state
+
+
+def save_rotation_index(index):
+    state = rotation_payload(index)
+    if use_remote_state():
+        push_remote_state(rotation=state)
+        return
     with open(ROTATION_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f)
+
+
+def save_progress(history_list, index: int | None = None, schedule: dict | None = None):
+    """Jeden zapis posted (+ opcjonalnie rotation/schedule) — mniej round-tripów do /state."""
+    trimmed = trim_posted_history(history_list)
+    if use_remote_state():
+        payload = {"posted": trimmed}
+        if index is not None:
+            payload["rotation"] = rotation_payload(index)
+        if schedule is not None:
+            payload["schedule"] = schedule
+        push_remote_state(**payload)
+        return
+    save_posted_history(history_list)
+    if index is not None:
+        save_rotation_index(index)
+    if schedule is not None:
+        with open(SCHEDULE_FILE, "w", encoding="utf-8") as f:
+            json.dump(schedule, f)
 
 
 def arctic_shift_search(params: dict, label: str) -> list | None:
@@ -805,6 +912,12 @@ def process_source(source: tuple, posted_ids: set, posted_history: list):
 def main():
     if not DISCORD_TOKEN:
         raise RuntimeError("Brak sekretu DISCORD_TOKEN z tokenem bota Discorda.")
+    if use_remote_state():
+        print(f"Stan: zdalny D1 przez {STATE_API_URL}/state")
+        fetch_remote_state(force=True)
+    else:
+        print("Stan: lokalne pliki JSON (brak STATE_API_URL / STATE_SECRET)")
+
     sources = load_sources()
     if not sources:
         print("Brak źródeł. Dodaj je na Discordzie komendą /add, np. /add source:r/NazwaSubreddita")
@@ -812,7 +925,7 @@ def main():
 
     fresh_state = state_is_from_other_repo()
     if fresh_state:
-        print("Pliki stanu pochodzą z innego repozytorium (kopia z szablonu). Zaczynam od zera.")
+        print("Stan pochodzi z innego repozytorium (kopia z szablonu). Zaczynam od zera.")
         posted_history, posted_ids = [], set()
     else:
         posted_history, posted_ids = load_posted_history()
@@ -825,7 +938,7 @@ def main():
         for source in chosen:
             print(f"Na żądanie (/post): {ONLY_SOURCE} → kanał {source[2]}")
             process_source(source, posted_ids, posted_history)
-        save_posted_history(posted_history)
+        save_progress(posted_history)
         return
 
     index = 0 if fresh_state else load_rotation_index() % len(sources)
@@ -835,10 +948,9 @@ def main():
 
         # Zapis po każdym źródle, żeby przerwany przebieg nie zgubił tego, co już wysłano
         index = (index + 1) % len(sources)
-        save_posted_history(posted_history)
-        save_rotation_index(index)
+        save_progress(posted_history, index)
 
-    save_schedule(sources, index)
+    save_progress(posted_history, index, build_schedule(sources, index))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,18 @@
+name = "discord-pull"
+main = "worker/worker.js"
+compatibility_date = "2025-01-01"
+
+# Po utworzeniu bazy: wrangler d1 create discord-pull
+# wklej database_id poniżej, potem: wrangler d1 execute discord-pull --remote --file=schema.sql
+[[d1_databases]]
+binding = "DB"
+database_name = "discord-pull"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+[triggers]
+crons = ["*/10 * * * *"]
+
+# Sekrety (wrangler secret put …): DISCORD_PUBLIC_KEY, GITHUB_TOKEN, STATE_SECRET
+# Zwykłe zmienne możesz też ustawić w dashboardzie:
+# [vars]
+# GITHUB_REPO = "WojciechGalant1/discord-pull"

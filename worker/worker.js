@@ -1,5 +1,9 @@
-// Cloudflare Worker: uruchamia bota według harmonogramu (Cron Trigger) i obsługuje komendy Discorda.
-// Zmienne w ustawieniach Workera: DISCORD_PUBLIC_KEY, GITHUB_REPO (np. login/discord-pull), GITHUB_TOKEN (sekret).
+// Cloudflare Worker: Discord commands + cron → GitHub Actions + /state (D1) dla bota.
+// Deploy: npx wrangler deploy
+// Sekrety: DISCORD_PUBLIC_KEY, GITHUB_TOKEN, STATE_SECRET
+// Vars: GITHUB_REPO
+
+import { Store } from "./store.js";
 
 const EPHEMERAL = 64;
 const DEFAULT_INTERVAL_MINUTES = 10;
@@ -7,8 +11,18 @@ const PREFIXES = { reddit: "r/", user: "u/", redgifs: "redgifs/" };
 
 export default {
   async fetch(request, env, ctx) {
-    if (request.method !== "POST") {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/state" || url.pathname === "/state/") {
+      return handleState(request, env);
+    }
+
+    if (request.method === "GET") {
       return new Response("discord-pull: Worker is running");
+    }
+
+    if (request.method !== "POST") {
+      return new Response("Method not allowed", { status: 405 });
     }
 
     const signature = request.headers.get("X-Signature-Ed25519");
@@ -51,6 +65,59 @@ export default {
   },
 };
 
+function store(env) {
+  if (!env.DB) {
+    throw new Error("D1 binding DB is missing — configure wrangler.toml / dashboard");
+  }
+  return new Store(env.DB);
+}
+
+// ---------- /state (GitHub Actions ↔ D1) ----------
+
+function stateAuthorized(request, env) {
+  const secret = (env.STATE_SECRET || "").trim();
+  if (!secret) return false;
+  const header = request.headers.get("Authorization") || "";
+  const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
+  return token && token === secret;
+}
+
+async function handleState(request, env) {
+  if (!stateAuthorized(request, env)) {
+    return json({ error: "unauthorized" }, 401);
+  }
+
+  const db = store(env);
+
+  if (request.method === "GET") {
+    const state = await db.exportState();
+    return json(state);
+  }
+
+  if (request.method === "PUT") {
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return json({ error: "invalid json" }, 400);
+    }
+    // Pełny import (migracja) albo zapis z bota (posted/rotation/schedule)
+    if (Array.isArray(body.sources) || body.repository != null) {
+      await db.importState(body);
+    } else {
+      await db.putBotState(body);
+    }
+    return json({ ok: true });
+  }
+
+  return json({ error: "method not allowed" }, 405);
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
 // ---------- Discord ----------
 
 async function isValidSignature(publicKey, signature, payload) {
@@ -74,7 +141,6 @@ function message(content) {
   return reply({ type: 4, data: { content: truncate(content), flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
 }
 
-// Discord czeka na odpowiedź tylko 3 s, a zapis do GitHuba i sprawdzanie źródła mogą trwać dłużej
 function deferred(ctx, interaction, work) {
   ctx.waitUntil(
     (async () => {
@@ -105,7 +171,7 @@ function option(interaction, name) {
   return interaction.data.options?.find((item) => item.name === name)?.value;
 }
 
-// ---------- GitHub ----------
+// ---------- GitHub (tylko dispatch Actions) ----------
 
 function github(env, path, init = {}) {
   return fetch(`https://api.github.com/repos/${env.GITHUB_REPO}/${path}`, {
@@ -119,52 +185,6 @@ function github(env, path, init = {}) {
   });
 }
 
-async function readRepoJson(env, file, fallback) {
-  const res = await github(env, `contents/${file}`);
-  if (res.status === 404) {
-    return { data: fallback, sha: undefined };
-  }
-  if (!res.ok) {
-    throw new Error(`could not read ${file} (GitHub HTTP ${res.status})`);
-  }
-  const body = await res.json();
-  const bytes = Uint8Array.from(atob(body.content.replace(/\n/g, "")), (char) => char.charCodeAt(0));
-  return { data: JSON.parse(new TextDecoder().decode(bytes)), sha: body.sha };
-}
-
-async function loadSources(env) {
-  const { data } = await readRepoJson(env, "sources.json", { sources: [] });
-  return data.repository && data.repository !== env.GITHUB_REPO ? [] : data.sources || [];
-}
-
-// Zmienia sources.json; ponawia, gdy w międzyczasie ktoś inny zapisał plik
-async function updateSources(env, change, commitMessage) {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const { data, sha } = await readRepoJson(env, "sources.json", { sources: [] });
-    const current = data.repository && data.repository !== env.GITHUB_REPO ? [] : data.sources || [];
-    const result = change(current);
-    if (!result.changed) {
-      return result.text;
-    }
-    const json = JSON.stringify({ repository: env.GITHUB_REPO, sources: result.sources }, null, 2) + "\n";
-    let binary = "";
-    for (const byte of new TextEncoder().encode(json)) {
-      binary += String.fromCharCode(byte);
-    }
-    const res = await github(env, "contents/sources.json", {
-      method: "PUT",
-      body: JSON.stringify({ message: `${commitMessage} [skip ci]`, content: btoa(binary), sha }),
-    });
-    if (res.ok) {
-      return result.text;
-    }
-    if (res.status !== 409 && res.status !== 422) {
-      throw new Error(`could not save sources.json (GitHub HTTP ${res.status})`);
-    }
-  }
-  throw new Error("sources.json kept changing, try again");
-}
-
 async function dispatchWorkflow(env, inputs) {
   const res = await github(env, "actions/workflows/run.yml/dispatches", {
     method: "POST",
@@ -175,17 +195,17 @@ async function dispatchWorkflow(env, inputs) {
   }
 }
 
-/** Cron czasem odpala się podwójnie; nie dokładaj kolejki, gdy Feed już leci lub czeka. */
 async function feedAlreadyBusy(env) {
-  const res = await github(
-    env,
-    "actions/workflows/run.yml/runs?per_page=5&event=workflow_dispatch",
-  );
-  if (!res.ok) {
-    return false;
-  }
+  const res = await github(env, "actions/workflows/run.yml/runs?per_page=5&event=workflow_dispatch");
+  if (!res.ok) return false;
   const runs = (await res.json()).workflow_runs || [];
-  return runs.some((run) => run.status === "queued" || run.status === "in_progress" || run.status === "waiting" || run.status === "pending");
+  return runs.some(
+    (run) =>
+      run.status === "queued" ||
+      run.status === "in_progress" ||
+      run.status === "waiting" ||
+      run.status === "pending",
+  );
 }
 
 async function dispatchScheduled(env, minutes) {
@@ -217,7 +237,6 @@ function parseSource(text) {
   return { type: prefix === "r" ? "reddit" : "user", name: match[2] };
 }
 
-// true – źródło ma treści, false – nie istnieje albo jest puste, null – nie udało się sprawdzić
 async function sourceExists(source) {
   try {
     if (source.type === "redgifs") {
@@ -243,6 +262,10 @@ function sameSource(a, b) {
   return a.type === b.type && a.name.toLowerCase() === b.name.toLowerCase();
 }
 
+async function loadSources(env) {
+  return store(env).listSources();
+}
+
 async function addSource(env, interaction) {
   const source = parseSource(option(interaction, "source") || "");
   if (!source) {
@@ -258,20 +281,13 @@ async function addSource(env, interaction) {
     return `Found no posts for \`${label(source)}\`. Check the name.`;
   }
 
-  return updateSources(
-    env,
-    (sources) => {
-      if (sources.some((item) => sameSource(item, source) && item.channel_id === channelId)) {
-        return { changed: false, text: `\`${label(source)}\` already posts in <#${channelId}>.` };
-      }
-      return {
-        changed: true,
-        sources: [...sources, { ...source, channel_id: channelId, channel_name: channelName }],
-        text: `Added \`${label(source)}\` → <#${channelId}>. It will post when its turn comes (see /when), or right away with /post.`,
-      };
-    },
-    `Add ${label(source)}`,
-  );
+  const db = store(env);
+  const existing = await db.listSources();
+  if (existing.some((item) => sameSource(item, source) && item.channel_id === String(channelId))) {
+    return `\`${label(source)}\` already posts in <#${channelId}>.`;
+  }
+  await db.addSource({ ...source, channel_id: channelId, channel_name: channelName });
+  return `Added \`${label(source)}\` → <#${channelId}>. It will post when its turn comes (see /when), or right away with /post.`;
 }
 
 async function removeSource(env, interaction) {
@@ -280,17 +296,11 @@ async function removeSource(env, interaction) {
   if (!source) {
     return "Unknown source. Pick one from the list.";
   }
-  return updateSources(
-    env,
-    (sources) => {
-      const kept = sources.filter((item) => !(sameSource(item, source) && (!channelId || item.channel_id === channelId)));
-      if (kept.length === sources.length) {
-        return { changed: false, text: `\`${label(source)}\` is not on the list.` };
-      }
-      return { changed: true, sources: kept, text: `Removed \`${label(source)}\`${channelId ? ` from <#${channelId}>` : ""}.` };
-    },
-    `Remove ${label(source)}`,
-  );
+  const removed = await store(env).removeSource(source.type, source.name, channelId || null);
+  if (!removed) {
+    return `\`${label(source)}\` is not on the list.`;
+  }
+  return `Removed \`${label(source)}\`${channelId ? ` from <#${channelId}>` : ""}.`;
 }
 
 async function postNow(env, interaction) {
@@ -335,7 +345,8 @@ async function listText(env) {
 }
 
 async function whenText(env, interaction) {
-  const { data: schedule } = await readRepoJson(env, "schedule.json", null);
+  const db = store(env);
+  const schedule = await db.getMeta("schedule", null);
   if (!schedule) {
     return "No schedule yet. It appears after the bot's first run.";
   }
@@ -343,10 +354,7 @@ async function whenText(env, interaction) {
   const now = Math.floor(Date.now() / 1000);
   const interval = (schedule.interval_minutes || DEFAULT_INTERVAL_MINUTES) * 60;
   const perRun = schedule.sources_per_run || 5;
-  // Średni czas obsłużenia jednego źródła w przebiegu Actions (download + upload)
   const secondsPerSource = 45;
-  // Cron Trigger uruchamia bota w pełnych wielokrotnościach interwału; jeśli przebieg z bieżącego terminu
-  // jeszcze się nie zapisał, kolejka w schedule.json jest o jeden przebieg do tyłu
   const currentTick = Math.floor(now / interval) * interval;
   const base = (schedule.last_run < currentTick ? currentTick : currentTick + interval) + 60;
 

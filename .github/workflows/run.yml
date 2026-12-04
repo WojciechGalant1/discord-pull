@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   run-bot:
@@ -25,12 +25,6 @@ jobs:
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
-      # Queued runs keep the SHA from dispatch time; after concurrency wait that SHA is stale
-      # and would re-process the same rotation window (duplicate posts). Always sync first.
-      - name: Sync to latest main
-        run: |
-          git fetch origin main
-          git reset --hard origin/main
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -41,47 +35,8 @@ jobs:
         timeout-minutes: 8
         env:
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          STATE_API_URL: ${{ secrets.STATE_API_URL }}
+          STATE_SECRET: ${{ secrets.STATE_SECRET }}
           RUN_INTERVAL_MINUTES: ${{ inputs.interval_minutes }}
           ONLY_SOURCE: ${{ inputs.source }}
         run: python bot.py
-      - name: Save posted history
-        if: ${{ !cancelled() }}
-        run: |
-          git config --local user.email "action@github.com"
-          git config --local user.name "GitHub Action"
-          cp posted.json /tmp/posted.json
-          cp rotation.json /tmp/rotation.json
-          cp schedule.json /tmp/schedule.json 2>/dev/null || true
-          for attempt in 1 2 3 4 5; do
-            git fetch origin main
-            git reset --hard origin/main
-            python - <<'EOF'
-          import json
-          from bot import trim_posted_history, MAX_HISTORY
-          def load(path):
-              try:
-                  with open(path, encoding="utf-8") as f:
-                      return json.load(f)
-              except Exception:
-                  return []
-          # NIE ucinać ślepo do 3000 — chronimy url/sha256/ahash/redgifs
-          merged = trim_posted_history(load("posted.json") + load("/tmp/posted.json"), MAX_HISTORY)
-          with open("posted.json", "w", encoding="utf-8") as f:
-              json.dump(merged, f)
-          EOF
-            cp /tmp/rotation.json rotation.json
-            if [ -f /tmp/schedule.json ]; then
-              cp /tmp/schedule.json schedule.json
-              git add schedule.json
-            fi
-            git add posted.json rotation.json
-            if git diff --cached --quiet; then
-              exit 0
-            fi
-            git commit -m "Update feed state [skip ci]"
-            if git push origin HEAD:main; then
-              exit 0
-            fi
-            sleep $((attempt * 3))
-          done
-          exit 1

@@ -36,8 +36,10 @@ from bot import (
     load_sources,
     media_hash_key,
     normalized_media_url,
+    push_remote_state,
     redgifs_id_from_url,
     trim_posted_history,
+    use_remote_state,
 )
 
 # Autor postów feeda (discord-pull); cleanup często leci innym botem z Manage Messages
@@ -348,6 +350,16 @@ def clean_channel(
 
 
 def seed_posted(keys: set[str]) -> int:
+    if use_remote_state():
+        from bot import fetch_remote_state
+
+        existing = list(fetch_remote_state(force=True).get("posted") or [])
+        before = len(existing)
+        merged = trim_posted_history(existing + sorted(keys))
+        push_remote_state(posted=merged)
+        print(f"D1 posted: {before} → {len(merged)} (+{max(0, len(merged) - before)} netto po trim)")
+        return max(0, len(merged) - before)
+
     path = Path(__file__).resolve().parent / STATE_FILE
     try:
         existing = json.loads(path.read_text(encoding="utf-8"))
