@@ -14,17 +14,31 @@ STATE_FILE = "posted.json"
 ROTATION_FILE = "rotation.json"
 SCHEDULE_FILE = "schedule.json"
 SOURCES_FILE = "sources.json"
+_SHARED_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shared")
+
+
+def _load_posted_history_config() -> dict:
+    """Wspólne limity z shared/posted_history.json (te same co worker/store.js)."""
+    path = os.path.join(_SHARED_DIR, "posted_history.json")
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+_POSTED_CFG = _load_posted_history_config()
 # ID posta + url/redgifs/sha256/dhash/vhash; przycinanie chroni klucze mediów (patrz trim_posted_history)
-MAX_HISTORY = 20000
-MEDIA_KEY_PREFIXES = ("url:", "sha256:", "dhash:", "ahash:", "vhash:", "redgifs:")
+MAX_HISTORY = int(_POSTED_CFG["max_history"])
+MEDIA_KEY_PREFIXES = tuple(_POSTED_CFG["media_key_prefixes"])
 # Difference-hash obrazów (16×16 → 256 bit). Lepszy niż ahash przy lekkim kadrowaniu.
 DHASH_SIZE = 16
 DHASH_MAX_DISTANCE = 10
-# Klatki wideo (udział w długości) → dhash; wymaga ffmpeg.
-# Wideo: NIE wystarczy 1 podobna klatka (FP). Trzeba ≥ VIDEO_MIN_FRAME_MATCHES przy ciaśniejszym progu.
+# Odrzuć prawie płaskie hashe (czerń, jednolite tło) — główne źródło FP.
+MIN_HASH_BITS = 32  # z 256; za mało / za dużo jedynek → brak dhash
+# Wideo: wyłącznie vhash (klatki pozycyjnie vs jeden film). ≥2 informatywne klatki; próg ciaśniejszy.
 VIDEO_HASH_POSITIONS = (0.1, 0.5, 0.9)
 VIDEO_DHASH_MAX_DISTANCE = 8
 VIDEO_MIN_FRAME_MATCHES = 2
+# Przy pominiętym duplikacie zapisujemy tylko dokładne klucze (bez dryfu progu dhash).
+EXACT_MEDIA_PREFIXES = ("url:", "sha256:", "redgifs:")
 SOURCES_PER_RUN = 5  # Ile kolejnych źródeł z kolejki obsłużyć w jednym przebiegu
 TOP_DAY_LIMIT = 5  # Ile najlepszych postów z TOP dnia (top/?t=day) sprawdzać w każdym przebiegu
 MAX_UPLOAD_BYTES = int(9.5 * 1024 * 1024)  # Bezpieczny limit załącznika na serwerze bez boostów (10 MiB)
@@ -44,7 +58,7 @@ MEDIA_TYPES = {
 ROLE_ID = ""  # Pusty tekst wyłącza oznaczanie roli w postach
 SOURCE_PREFIXES = {"reddit": "r/", "user": "u/", "redgifs": "redgifs/"}
 
-def _load_dev_vars():
+def load_dev_vars():
     """Wczytaj lokalne .dev.vars do os.environ (nie nadpisuje już ustawionych zmiennych)."""
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".dev.vars")
     if not os.path.isfile(path):
@@ -64,7 +78,7 @@ def _load_dev_vars():
         pass
 
 
-_load_dev_vars()
+load_dev_vars()
 
 DISCORD_API = "https://discord.com/api/v10"
 DISCORD_TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
@@ -167,10 +181,12 @@ def source_label(kind: str, name: str) -> str:
     return SOURCE_PREFIXES[kind] + name
 
 
-def discord_api(method: str, path: str, **kwargs) -> requests.Response:
+def discord_api(method: str, path: str, *, headers: dict | None = None, **kwargs) -> requests.Response:
+    """Discord REST z retry przy HTTP 429. `headers=None` → DISCORD_HEADERS bota feeda."""
     kwargs.setdefault("timeout", 30)
+    hdrs = headers if headers is not None else DISCORD_HEADERS
     for attempt in range(3):
-        r = requests.request(method, DISCORD_API + path, headers=DISCORD_HEADERS, **kwargs)
+        r = requests.request(method, DISCORD_API + path, headers=hdrs, **kwargs)
         if r.status_code != 429 or attempt == 2:
             return r
         retry_after = 2.0
@@ -239,16 +255,6 @@ def build_schedule(sources: list, next_index: int) -> dict:
     }
 
 
-def save_schedule(sources: list, next_index: int):
-    """Harmonogram dla /when — D1 albo lokalny schedule.json."""
-    schedule = build_schedule(sources, next_index)
-    if use_remote_state():
-        push_remote_state(schedule=schedule)
-        return
-    with open(SCHEDULE_FILE, "w", encoding="utf-8") as f:
-        json.dump(schedule, f)
-
-
 def load_posted_history():
     if use_remote_state():
         items = list(dict.fromkeys(fetch_remote_state().get("posted") or []))
@@ -258,7 +264,11 @@ def load_posted_history():
 
 
 def trim_posted_history(history_list, limit: int = MAX_HISTORY) -> list:
-    """Limit ilościowy (bez TTL): najpierw wyrzuca gołe ID postów; klucze mediów zostają dłużej."""
+    """Limit ilościowy (bez TTL): najpierw wyrzuca gołe ID postów; klucze mediów zostają dłużej.
+
+    Algorytm musi być zsynchronizowany z worker/store.js `trimPostedHistory`
+    (limity: shared/posted_history.json).
+    """
     items = list(dict.fromkeys(history_list))
     if len(items) <= limit:
         return items
@@ -335,7 +345,12 @@ def save_progress(history_list, index: int | None = None, schedule: dict | None 
 
 
 def arctic_shift_search(params: dict, label: str) -> list | None:
-    """Reddit blokuje adresy IP GitHub Actions, więc posty są pobierane z publicznego archiwum Arctic Shift."""
+    """Pobiera posty z Arctic Shift.
+
+    Zwraca:
+      - list (może być pusta) — SUCCESS / EMPTY
+      - None — ERROR (HTTP / timeout po stronie API)
+    """
     for attempt in range(2):
         res = requests.get(ARCTIC_SHIFT_URL, params=params, timeout=30)
         # 422 to zwykle chwilowy limit czasu po stronie archiwum ("Timeout. Maybe slow down a bit")
@@ -372,15 +387,23 @@ def fetch_top_day_posts(sub_name: str):
     )
 
 
-def fetch_older_posts(sub_name: str, posted_ids: set):
-    # Najpierw sprawdź starsze posty sprzed >2 dni, a jeśli wszystkie były wysłane — losowe okno z ostatniego roku
+def fetch_older_posts(sub_name: str, posted_ids: set) -> list | None:
+    """Starsze posty do fallbacku.
+
+    Zwraca listę (może być pusta) albo None przy błędzie API (nie mylić z brakiem wyników).
+    """
+    # Najpierw >2 dni wstecz; jeśli wszystko już było — losowe okno z ostatniego roku
+    saw_success = False
     for before_days in (2, random.randint(14, 300)):
         params = {"subreddit": sub_name, "sort": "desc", "limit": 100, "before": f"{before_days}d"}
-        posts = arctic_shift_search(params, f"r/{sub_name}") or []
+        posts = arctic_shift_search(params, f"r/{sub_name}")
+        if posts is None:
+            continue
+        saw_success = True
         unseen = [p for p in posts if is_valid_media_post(p) and not is_posted(p, posted_ids)]
         if unseen:
             return unseen
-    return []
+    return [] if saw_success else None
 
 
 def unwrap_post_source(post_data: dict) -> dict:
@@ -415,14 +438,23 @@ def media_hash_key(data: bytes) -> str:
 
 
 def image_dhash_key(data: bytes) -> str | None:
-    """Perceptual difference-hash — ten sam obraz po reuploadzie / lekkim kadrze / innej kompresji."""
+    """Perceptual difference-hash — ten sam obraz po reuploadzie / lekkim kadrze / innej kompresji.
+
+    Zwraca None dla nieinformatywnych obrazów (za mało / za dużo gradientu) oraz przy błędzie.
+    """
     try:
-        from PIL import Image
+        from PIL import Image, ImageOps
     except ImportError:
         return None
     try:
         img = Image.open(io.BytesIO(data))
         img.load()
+        img = ImageOps.exif_transpose(img)
+        # Przezroczystość → szare tło (sam convert("L") robi z alphy czerń → fałszywe trafienia)
+        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in getattr(img, "info", {})):
+            img = img.convert("RGBA")
+            bg = Image.new("RGBA", img.size, (128, 128, 128, 255))
+            img = Image.alpha_composite(bg, img)
         # (size+1) × size: porównanie sąsiednich pikseli w poziomie
         img = img.convert("L").resize((DHASH_SIZE + 1, DHASH_SIZE), Image.Resampling.LANCZOS)
         pixels = list(img.getdata())
@@ -434,30 +466,33 @@ def image_dhash_key(data: bytes) -> str | None:
                 if pixels[row + x] > pixels[row + x + 1]:
                     bits |= 1 << bit_i
                 bit_i += 1
-        width = (DHASH_SIZE * DHASH_SIZE + 3) // 4
+        total_bits = DHASH_SIZE * DHASH_SIZE
+        ones = bits.bit_count()
+        if ones < MIN_HASH_BITS or ones > total_bits - MIN_HASH_BITS:
+            return None
+        width = (total_bits + 3) // 4
         return f"dhash:{bits:0{width}x}"
     except Exception:
         return None
 
 
-# Alias dla cleanup / starych importów
-def image_ahash_key(data: bytes) -> str | None:
-    return image_dhash_key(data)
-
-
 def _dhash_bits(key: str) -> int | None:
-    if not isinstance(key, str):
+    """Tylko dhash: (ahash: ma inną długość — nie mieszamy w XOR)."""
+    if not isinstance(key, str) or not key.startswith("dhash:"):
         return None
-    for prefix in ("dhash:", "ahash:"):
-        if key.startswith(prefix):
-            try:
-                return int(key[len(prefix) :], 16)
-            except ValueError:
-                return None
-    return None
+    try:
+        return int(key[6:], 16)
+    except ValueError:
+        return None
 
 
 def dhash_distance(a: str, b: str) -> int | None:
+    if not (isinstance(a, str) and isinstance(b, str)):
+        return None
+    if not (a.startswith("dhash:") and b.startswith("dhash:")):
+        return None
+    if len(a) != len(b):
+        return None
     x, y = _dhash_bits(a), _dhash_bits(b)
     if x is None or y is None:
         return None
@@ -465,28 +500,16 @@ def dhash_distance(a: str, b: str) -> int | None:
 
 
 def is_known_dhash(dhash_key: str, posted_ids: set, max_dist: int = DHASH_MAX_DISTANCE) -> bool:
+    """Porównuje obraz tylko ze standalone dhash: tej samej długości (bez ahash i bez składowych vhash)."""
     if dhash_key in posted_ids:
         return True
     for existing in posted_ids:
-        if not isinstance(existing, str):
+        if not isinstance(existing, str) or not existing.startswith("dhash:"):
             continue
-        if existing.startswith(("dhash:", "ahash:")):
-            dist = dhash_distance(dhash_key, existing)
-            if dist is not None and dist <= max_dist:
-                return True
-        # vhash:hex.hex.hex — porównaj składowe
-        if existing.startswith("vhash:"):
-            for part in existing[6:].split("."):
-                if not part:
-                    continue
-                dist = dhash_distance(dhash_key, f"dhash:{part}")
-                if dist is not None and dist <= max_dist:
-                    return True
+        dist = dhash_distance(dhash_key, existing)
+        if dist is not None and dist <= max_dist:
+            return True
     return False
-
-
-def is_known_ahash(ahash_key: str, posted_ids: set, max_dist: int = DHASH_MAX_DISTANCE) -> bool:
-    return is_known_dhash(ahash_key, posted_ids, max_dist)
 
 
 def _ffmpeg_bin() -> str | None:
@@ -527,23 +550,28 @@ def _video_duration_seconds(path: str) -> float | None:
         return None
 
 
-def extract_video_frame_pngs(video_bytes: bytes, positions: tuple[float, ...] = VIDEO_HASH_POSITIONS) -> list[bytes]:
-    """Wyciąga klatki PNG przez ffmpeg; pusta lista gdy brak ffmpeg / błąd."""
+def extract_video_frame_pngs(
+    video_bytes: bytes, positions: tuple[float, ...] = VIDEO_HASH_POSITIONS
+) -> list[bytes | None]:
+    """Klatki PNG w kolejności `positions`; None = nieudane wyciągnięcie (zachowuje indeks pozycji)."""
     ffmpeg = _ffmpeg_bin()
     if not ffmpeg or not video_bytes:
-        return []
+        return [None] * len(positions)
     import subprocess
     import tempfile
 
-    frames: list[bytes] = []
+    frames: list[bytes | None] = []
     with tempfile.TemporaryDirectory(prefix="discord-pull-vhash-") as tmp:
         src = os.path.join(tmp, "in.mp4")
         with open(src, "wb") as f:
             f.write(video_bytes)
         duration = _video_duration_seconds(src) or 0.0
         for i, pos in enumerate(positions):
-            # Bez znanej długości: stałe offsety w sekundach
-            seek = max(0.0, duration * pos) if duration > 0.5 else float(i)
+            if duration > 0.5:
+                # Unikaj -ss na samym końcu (często pusta / nieudana klatka)
+                seek = min(max(0.0, duration * pos), max(0.0, duration - 0.25))
+            else:
+                seek = float(i)
             out = os.path.join(tmp, f"f{i}.png")
             try:
                 subprocess.run(
@@ -568,45 +596,98 @@ def extract_video_frame_pngs(video_bytes: bytes, positions: tuple[float, ...] = 
                 with open(out, "rb") as fh:
                     frames.append(fh.read())
             except Exception:
-                continue
+                frames.append(None)
     return frames
 
 
 def video_perceptual_keys(video_bytes: bytes) -> list[str]:
-    """Klucze dhash klatek + łączony vhash (gdy ffmpeg dostępny)."""
-    keys: list[str] = []
+    """Jeden klucz vhash: (pozycje oddzielone kropką). Pusto gdy <2 informatywne klatki."""
     parts: list[str] = []
     for png in extract_video_frame_pngs(video_bytes):
-        dk = image_dhash_key(png)
-        if not dk:
+        if not png:
+            parts.append("")
             continue
-        keys.append(dk)
-        parts.append(dk[6:])
-    if len(parts) >= 2:
-        keys.append("vhash:" + ".".join(parts))
-    return keys
+        dk = image_dhash_key(png)
+        parts.append(dk[6:] if dk else "")
+    if sum(1 for p in parts if p) >= 2:
+        return ["vhash:" + ".".join(parts)]
+    return []
+
+
+def video_is_known(vkey: str, posted_ids: set) -> bool:
+    """Duplikat wideo tylko gdy ≥ VIDEO_MIN_FRAME_MATCHES pozycji pasuje do *jednego* vhash:."""
+    if not isinstance(vkey, str) or not vkey.startswith("vhash:"):
+        return False
+    if vkey in posted_ids:
+        return True
+    mine = vkey[6:].split(".")
+    for existing in posted_ids:
+        if not isinstance(existing, str) or not existing.startswith("vhash:"):
+            continue
+        theirs = existing[6:].split(".")
+        hits = 0
+        for a, b in zip(mine, theirs):
+            if not a or not b or len(a) != len(b):
+                continue
+            try:
+                dist = (int(a, 16) ^ int(b, 16)).bit_count()
+            except ValueError:
+                continue
+            if dist <= VIDEO_DHASH_MAX_DISTANCE:
+                hits += 1
+        if hits >= VIDEO_MIN_FRAME_MATCHES:
+            return True
+    return False
 
 
 def perceptual_keys_known(keys: list[str], posted_ids: set) -> bool:
-    """Obraz (1 dhash): jak dotychczas. Wideo (≥2 dhash): większość klatek + ciaśniejszy próg."""
+    """Wideo → video_is_known. Obraz → dhash vs dhash. Bez vhash / <2 klatek → False (zostaje sha256)."""
+    vkeys = [k for k in keys if isinstance(k, str) and k.startswith("vhash:")]
+    if vkeys:
+        return any(video_is_known(k, posted_ids) for k in vkeys)
     frames = [k for k in keys if isinstance(k, str) and k.startswith("dhash:")]
-    for key in keys:
-        if isinstance(key, str) and key.startswith("vhash:") and key in posted_ids:
-            return True
-
-    if len(frames) >= 2:
-        matched = sum(
-            1 for k in frames if is_known_dhash(k, posted_ids, VIDEO_DHASH_MAX_DISTANCE)
-        )
-        need = min(VIDEO_MIN_FRAME_MATCHES, len(frames))
-        return matched >= need
-
-    # Pojedynczy obraz
     return any(is_known_dhash(k, posted_ids) for k in frames)
 
 
-def is_known_video_perceptual(video_bytes: bytes, posted_ids: set) -> bool:
-    return perceptual_keys_known(video_perceptual_keys(video_bytes), posted_ids)
+def exact_media_keys(keys: list[str]) -> list[str]:
+    """Klucze dokładne do zapisu przy pominiętym duplikacie (bez dhash/vhash — bez dryfu progu)."""
+    return [k for k in keys if isinstance(k, str) and k.startswith(EXACT_MEDIA_PREFIXES)]
+
+
+VIDEO_NAME_SUFFIXES = (".mp4", ".mov", ".webm", ".gifv")
+
+
+def is_video_media(data: bytes, *, name: str = "", content_type: str = "") -> bool:
+    """Heurystyka: Content-Type / rozszerzenie / magiczna liczba ftyp (mp4)."""
+    ctype = (content_type or "").lower()
+    if "video" in ctype:
+        return True
+    path = urlparse(name).path.lower() if "://" in name else (name or "").lower()
+    if path.endswith(VIDEO_NAME_SUFFIXES):
+        return True
+    return len(data) > 32 and data[4:8] == b"ftyp"
+
+
+def media_fingerprint_keys(
+    data: bytes,
+    *,
+    name: str = "",
+    content_type: str = "",
+    source_url: str = "",
+) -> list[str]:
+    """sha256 + dhash/vhash (+ opcjonalnie url:) — wspólne dla send_media i cleanup."""
+    keys: list[str] = [media_hash_key(data)]
+    if is_video_media(data, name=name or source_url, content_type=content_type):
+        keys.extend(video_perceptual_keys(data))
+    else:
+        dhash = image_dhash_key(data)
+        if dhash:
+            keys.append(dhash)
+    if source_url:
+        nk = normalized_media_url(source_url)
+        if nk:
+            keys.append(f"url:{nk}")
+    return keys
 
 
 def redgifs_id_from_url(url: str) -> str:
@@ -796,16 +877,18 @@ def _redgifs_key(gif: dict) -> str:
     return f"redgifs:{(gif.get('id') or '').strip().lower()}"
 
 
-def fetch_redgifs_top_unseen(niche: str, posted_ids: set) -> list:
-    # Pierwsza strona najpopularniejszych (?order=top), a gdy wszystko z niej było, losowa dalsza strona
+def fetch_redgifs_top_unseen(niche: str, posted_ids: set) -> list | None:
+    """Niewysłane z order=top. None = błąd API; [] = sukces, ale nic nowego."""
     gifs, pages = fetch_redgifs_niche(niche, "top", 1)
-    if not gifs:
-        return []
+    if gifs is None:
+        return None
     unseen = [g for g in gifs if _redgifs_key(g) not in posted_ids]
     if unseen or pages < 2:
         return unseen
     gifs, _ = fetch_redgifs_niche(niche, "top", random.randint(2, min(pages, REDGIFS_TOP_MAX_PAGE)))
-    return [g for g in gifs or [] if _redgifs_key(g) not in posted_ids]
+    if gifs is None:
+        return None
+    return [g for g in gifs if _redgifs_key(g) not in posted_ids]
 
 
 def resolve_redgifs_mp4(gif_id: str, urls: dict | None = None) -> bytes | None:
@@ -825,8 +908,8 @@ def resolve_redgifs_mp4(gif_id: str, urls: dict | None = None) -> bytes | None:
     return None
 
 
-def message_header(_title: str = "") -> str:
-    """Bez tytułu posta — tylko opcjonalny ping roli; media idą jako załączniki."""
+def message_header() -> str:
+    """Opcjonalny ping roli; media idą jako załączniki (bez tytułu posta)."""
     if ROLE_ID:
         return f"<@&{ROLE_ID}>"
     return ""
@@ -872,14 +955,6 @@ def media_file(url: str, data: bytes, fallback_name: str) -> tuple:
     return name, data, MEDIA_TYPES[ext]
 
 
-def post_with_links(channel_id: str, header: str, links: list[str]) -> bool:
-    # Discord ukrywa adres tylko wtedy, gdy wiadomość zawiera sam link, więc tytuł idzie osobno
-    ok = post_to_discord(channel_id, header, embeds=False) if header else False
-    for link in links:
-        ok = post_to_discord(channel_id, link) or ok
-    return ok
-
-
 def send_media(
     channel_id: str,
     header: str,
@@ -900,28 +975,14 @@ def send_media(
         if not data:
             print(f"Pominięto niedostępne media: {url[:120]}")
             continue
-        hash_key = media_hash_key(data)
-        path_lower = urlparse(url).path.lower()
-        perceptual_keys: list[str] = []
-        if path_lower.endswith((".mp4", ".mov", ".webm", ".gifv")) or (
-            len(data) > 32 and data[4:8] == b"ftyp"
-        ):
-            perceptual_keys = video_perceptual_keys(data)
-            known = hash_key in posted_ids or perceptual_keys_known(perceptual_keys, posted_ids)
-        else:
-            dhash_key = image_dhash_key(data)
-            if dhash_key:
-                perceptual_keys = [dhash_key]
-            known = hash_key in posted_ids or (dhash_key is not None and is_known_dhash(dhash_key, posted_ids))
-        if known:
-            extras = [k for k in (url_key, hash_key, *perceptual_keys) if k]
-            mark_posted(extras, posted_ids, posted_history)
+        keys = media_fingerprint_keys(data, name=url, source_url=url)
+        hash_key = next(k for k in keys if k.startswith("sha256:"))
+        perceptual_keys = [k for k in keys if k.startswith(("dhash:", "vhash:"))]
+        if hash_key in posted_ids or perceptual_keys_known(perceptual_keys, posted_ids):
+            mark_posted(exact_media_keys(keys), posted_ids, posted_history)
             label = (perceptual_keys[0] if perceptual_keys else hash_key)[:48]
             print(f"Pominięto duplikat obrazu/pliku: {label}…")
             continue
-        keys = [hash_key, *perceptual_keys]
-        if url_key:
-            keys.append(url_key)
         items.append((media_file(url, data, f"{name_prefix}_{i + 1}"), keys))
 
     if not items:
@@ -974,25 +1035,25 @@ def send_redgifs(
         print(f"Pominięto RedGifs bez pliku mp4: {gif_id}")
         return False
 
-    hash_key = media_hash_key(video_bytes)
-    perceptual_keys = video_perceptual_keys(video_bytes)
+    content_keys = media_fingerprint_keys(
+        video_bytes, name=f"{gif_id}.mp4", content_type="video/mp4"
+    )
+    perceptual_keys = [k for k in content_keys if k.startswith(("dhash:", "vhash:"))]
+    hash_key = next(k for k in content_keys if k.startswith("sha256:"))
     if hash_key in posted_ids or perceptual_keys_known(perceptual_keys, posted_ids):
-        mark_posted([gif_key, hash_key, *perceptual_keys], posted_ids, posted_history)
+        mark_posted([gif_key, *exact_media_keys(content_keys)], posted_ids, posted_history)
         print(f"Pominięto duplikat wideo RedGifs: {gif_id}")
         return False
     ok = post_to_discord(channel_id, header, files=[(f"{gif_id}.mp4", video_bytes, "video/mp4")], embeds=False)
     if ok:
-        mark_posted([gif_key, hash_key, *perceptual_keys], posted_ids, posted_history)
+        mark_posted([gif_key, *content_keys], posted_ids, posted_history)
     else:
         print(f"Upload RedGifs nieudany (nie oznaczam — spróbuje ponownie): {gif_id}")
     return ok
 
 
 def send_post(channel_id: str, post_data: dict, posted_ids: set, posted_history: list) -> bool:
-    title = html.unescape((post_data.get("title") or "").strip())
-    if len(title) > 250:
-        title = title[:247] + "..."
-    header = message_header(title)
+    header = message_header()
 
     source = unwrap_post_source(post_data)
     raw_url = post_url(source)
@@ -1062,6 +1123,9 @@ def process_subreddit(sub_name: str, channel_id: str, posted_ids: set, posted_hi
     # Fallback: jeśli w TOP dnia nie pojawił się żaden nowy (niewysłany) post, wyślij 1 starszy post z roku
     time.sleep(1)
     unseen_old = fetch_older_posts(sub_name, posted_ids)
+    if unseen_old is None:
+        print(f"Błąd API przy pobieraniu starszych postów dla {label} — pomijam fallback")
+        return
     if not unseen_old:
         print(f"Brak nowych i starszych postów dla {label} (sprawdź nazwę subreddita)")
         return
@@ -1092,6 +1156,9 @@ def process_user(author: str, channel_id: str, posted_ids: set, posted_history: 
             break
         params["before"] = posts[-1]["created_utc"]
         posts = arctic_shift_search(params, label)
+        if posts is None:
+            print(f"Błąd API przy dalszej historii {label} — przerywam fallback")
+            return
         if not posts:
             break
     print(f"Brak niewysłanych postów z mediami dla {label} (sprawdź nazwę użytkownika)")
@@ -1112,13 +1179,16 @@ def process_redgifs_niche(niche: str, channel_id: str, posted_ids: set, posted_h
         gif = random.choice(unseen)
     else:
         top_unseen = fetch_redgifs_top_unseen(niche, posted_ids)
+        if top_unseen is None:
+            print(f"Błąd API RedGifs (top) dla niszy {niche} — pomijam fallback")
+            return
         if not top_unseen:
             print(f"Brak nowych filmów w niszy RedGifs {niche}, także wśród najpopularniejszych")
             return
         gif = random.choice(top_unseen)
         print(f"Brak nowych filmów w \"hot\" – wysyłam film z najpopularniejszych (fallback) w niszy {niche}")
 
-    header = message_header(html.unescape((gif.get("description") or "").strip())[:250])
+    header = message_header()
     if send_redgifs(channel_id, gif["id"], header, posted_ids, posted_history, gif.get("urls")):
         print(f"Wysłano film {gif['id']} z niszy RedGifs {niche}")
         time.sleep(1.5)

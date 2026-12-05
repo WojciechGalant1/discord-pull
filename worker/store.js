@@ -1,7 +1,9 @@
 /** Dostęp do D1 — wzorzec jak daily-tasks / member-verify. */
 
-const MAX_HISTORY = 20000;
-const MEDIA_PREFIXES = ["url:", "sha256:", "dhash:", "ahash:", "vhash:", "redgifs:"];
+import trimConfig from "../shared/posted_history.json";
+
+const MAX_HISTORY = trimConfig.max_history;
+const MEDIA_PREFIXES = trimConfig.media_key_prefixes;
 
 function uniqueKeys(items) {
   const out = [];
@@ -18,7 +20,10 @@ function isMediaKey(key) {
   return typeof key === "string" && MEDIA_PREFIXES.some((p) => key.startsWith(p));
 }
 
-/** Jak bot.trim_posted_history — chroni klucze mediów. */
+/**
+ * Jak bot.trim_posted_history — chroni klucze mediów.
+ * Limity: shared/posted_history.json (wspólne z Pythonem).
+ */
 export function trimPostedHistory(historyList, limit = MAX_HISTORY) {
   const items = uniqueKeys(historyList);
   if (items.length <= limit) return items;

@@ -31,21 +31,20 @@ import requests
 from bot import (
     SOURCES_FILE,
     STATE_FILE,
-    image_dhash_key,
-    is_known_dhash,
+    discord_api,
+    download_file_within_limit,
     load_sources,
-    media_hash_key,
+    media_fingerprint_keys,
     normalized_media_url,
+    perceptual_keys_known,
     push_remote_state,
     redgifs_id_from_url,
     trim_posted_history,
     use_remote_state,
-    video_perceptual_keys,
 )
 
 # Autor postów feeda (discord-pull); cleanup często leci innym botem z Manage Messages
 FEED_BOT_ID = "1575225909479473416"
-API = "https://discord.com/api/v10"
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
 REDDIT_HOSTS = (
@@ -73,20 +72,6 @@ def resolve_token() -> str:
     return m.group(1)
 
 
-def api(method: str, path: str, headers: dict, **kwargs) -> requests.Response:
-    kwargs.setdefault("timeout", 30)
-    for attempt in range(3):
-        r = requests.request(method, API + path, headers=headers, **kwargs)
-        if r.status_code != 429 or attempt == 2:
-            return r
-        try:
-            wait = float(r.json().get("retry_after", 2.0))
-        except Exception:
-            wait = 2.0
-        time.sleep(wait + 0.5)
-    return r
-
-
 def channel_ids() -> list[str]:
     sources = load_sources()
     ids = sorted({c for *_, c in sources if c})
@@ -105,7 +90,7 @@ def fetch_author_messages(channel_id: str, author_id: str, headers: dict, limit:
         params = {"limit": batch_size}
         if before:
             params["before"] = before
-        r = api("GET", f"/channels/{channel_id}/messages", headers, params=params)
+        r = discord_api("GET", f"/channels/{channel_id}/messages", headers=headers, params=params)
         if r.status_code == 403:
             print(f"  brak dostępu do kanału {channel_id}")
             break
@@ -145,42 +130,27 @@ def message_urls(msg: dict) -> list[str]:
     return list(dict.fromkeys(urls))
 
 
-def download_bytes(url: str, max_bytes: int = 9_500_000) -> bytes | None:
-    try:
-        with requests.get(url, stream=True, timeout=25) as r:
-            if r.status_code != 200:
-                return None
-            buf = bytearray()
-            for chunk in r.iter_content(65536):
-                buf.extend(chunk)
-                if len(buf) > max_bytes:
-                    return None
-            return bytes(buf)
-    except Exception:
-        return None
-
-
 def fingerprint_message(msg: dict) -> set[str]:
-    """Klucze dedupu dla wiadomości (sha256 + dhash/vhash + znormalizowane URL)."""
+    """Klucze dedupu dla wiadomości — ta sama logika co bot.media_fingerprint_keys."""
     keys: set[str] = set()
     for att in msg.get("attachments") or []:
         url = att.get("url") or att.get("proxy_url")
         if not url:
             continue
-        data = download_bytes(url)
+        data = download_file_within_limit(url)
         if data:
-            keys.add(media_hash_key(data))
-            ctype = (att.get("content_type") or "").lower()
-            name = (att.get("filename") or url).lower()
-            if "video" in ctype or name.endswith((".mp4", ".mov", ".webm")):
-                keys.update(video_perceptual_keys(data))
-            else:
-                dhash = image_dhash_key(data)
-                if dhash:
-                    keys.add(dhash)
-        nk = normalized_media_url(url)
-        if nk:
-            keys.add(f"url:{nk}")
+            keys.update(
+                media_fingerprint_keys(
+                    data,
+                    name=att.get("filename") or url,
+                    content_type=att.get("content_type") or "",
+                    source_url=url,
+                )
+            )
+        else:
+            nk = normalized_media_url(url)
+            if nk:
+                keys.add(f"url:{nk}")
         time.sleep(0.05)
 
     for url in message_urls(msg):
@@ -196,12 +166,8 @@ def fingerprint_message(msg: dict) -> set[str]:
 def is_duplicate_fingerprint(fps: set[str], seen_keys: set[str]) -> bool:
     if fps & seen_keys:
         return True
-    from bot import perceptual_keys_known
-
     # Wideo / obrazy: ta sama konserwatywna reguła co w bot.py (wideo ≠ 1 klatka)
-    if perceptual_keys_known(sorted(fps), seen_keys):
-        return True
-    return False
+    return perceptual_keys_known(sorted(fps), seen_keys)
 
 
 def link_is_broken(url: str) -> bool:
@@ -275,16 +241,16 @@ def delete_messages(channel_id: str, message_ids: list[str], headers: dict, appl
         chunk = young[i : i + 100]
         i += len(chunk)
         if len(chunk) == 1:
-            r = api("DELETE", f"/channels/{channel_id}/messages/{chunk[0]}", headers)
+            r = discord_api("DELETE", f"/channels/{channel_id}/messages/{chunk[0]}", headers=headers)
             if r.status_code in (200, 204):
                 deleted += 1
             else:
                 print(f"  DELETE {chunk[0]} -> {r.status_code} {r.text[:120]}")
         else:
-            r = api(
+            r = discord_api(
                 "POST",
                 f"/channels/{channel_id}/messages/bulk-delete",
-                headers,
+                headers=headers,
                 json={"messages": chunk},
             )
             if r.status_code in (200, 204):
@@ -292,14 +258,16 @@ def delete_messages(channel_id: str, message_ids: list[str], headers: dict, appl
             else:
                 print(f"  bulk-delete -> {r.status_code} {r.text[:160]}; fallback single")
                 for mid in chunk:
-                    r2 = api("DELETE", f"/channels/{channel_id}/messages/{mid}", headers)
+                    r2 = discord_api(
+                        "DELETE", f"/channels/{channel_id}/messages/{mid}", headers=headers
+                    )
                     if r2.status_code in (200, 204):
                         deleted += 1
                     time.sleep(0.35)
         time.sleep(0.6)
 
     for mid in old:
-        r = api("DELETE", f"/channels/{channel_id}/messages/{mid}", headers)
+        r = discord_api("DELETE", f"/channels/{channel_id}/messages/{mid}", headers=headers)
         if r.status_code in (200, 204):
             deleted += 1
         else:
@@ -399,7 +367,7 @@ def main():
         "User-Agent": "DiscordBot (https://github.com/WojciechGalant1/discord-pull, cleanup)",
         "Content-Type": "application/json",
     }
-    me = api("GET", "/users/@me", headers)
+    me = discord_api("GET", "/users/@me", headers=headers)
     me.raise_for_status()
     actor = me.json()
     print(

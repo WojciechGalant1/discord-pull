@@ -15,22 +15,9 @@ from pathlib import Path
 
 import requests
 
+from bot import load_dev_vars
+
 ROOT = Path(__file__).resolve().parent
-
-
-def load_dev_vars():
-    path = ROOT / ".dev.vars"
-    if not path.exists():
-        return
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        key = key.strip()
-        value = value.strip().strip('"').strip("'")
-        if key and key not in os.environ:
-            os.environ[key] = value
 
 
 def load(name: str, default):
@@ -75,7 +62,7 @@ def main():
     )
     print(res.status_code, res.text[:500])
     res.raise_for_status()
-    print("OK — stan w D1. Możesz wyłączyć commitowanie posted/rotation/schedule w Actions.")
+    print("OK — stan w D1.")
 
 
 if __name__ == "__main__":
