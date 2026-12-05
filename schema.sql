@@ -17,3 +17,6 @@ CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+-- meta.version (JSON number) — optimistic concurrency dla PUT /state z bota
+-- meta.posted / rotation / schedule / repository — jak dotąd

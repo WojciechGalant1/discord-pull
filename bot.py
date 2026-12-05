@@ -110,24 +110,57 @@ def fetch_remote_state(force: bool = False) -> dict:
 
 
 def push_remote_state(*, posted=None, rotation=None, schedule=None, sources=None, repository=None):
+    """Zapis do D1 z OCC (expected_version). Przy 409: merge posted i ponów."""
     global _REMOTE_STATE_CACHE
-    payload = {}
-    if posted is not None:
-        payload["posted"] = posted
-    if rotation is not None:
-        payload["rotation"] = rotation
-    if schedule is not None:
-        payload["schedule"] = schedule
-    if sources is not None:
-        payload["sources"] = sources
-    if repository is not None:
-        payload["repository"] = repository
-    if not payload:
+    if not any(x is not None for x in (posted, rotation, schedule, sources, repository)):
         return
-    res = requests.put(f"{STATE_API_URL}/state", headers=_state_headers(), json=payload, timeout=90)
-    res.raise_for_status()
-    if _REMOTE_STATE_CACHE is not None:
-        _REMOTE_STATE_CACHE.update(payload)
+
+    working_posted = posted
+    for attempt in range(6):
+        cache = fetch_remote_state(force=(attempt > 0))
+        payload = {"expected_version": cache.get("version", 0)}
+        if working_posted is not None:
+            payload["posted"] = working_posted
+        if rotation is not None:
+            payload["rotation"] = rotation
+        if schedule is not None:
+            payload["schedule"] = schedule
+        if sources is not None:
+            payload["sources"] = sources
+        if repository is not None:
+            payload["repository"] = repository
+
+        res = requests.put(f"{STATE_API_URL}/state", headers=_state_headers(), json=payload, timeout=90)
+        if res.status_code == 409:
+            try:
+                body = res.json()
+            except Exception:
+                body = {}
+            remote = body.get("state") if isinstance(body, dict) else None
+            if not isinstance(remote, dict):
+                remote = fetch_remote_state(force=True)
+            else:
+                _REMOTE_STATE_CACHE = remote
+            if working_posted is not None:
+                working_posted = trim_posted_history(
+                    list(remote.get("posted") or []) + list(working_posted)
+                )
+            print(f"Konflikt wersji stanu D1 (próba {attempt + 1}/6) — merge i ponawiam")
+            time.sleep(0.4 * (attempt + 1))
+            continue
+        res.raise_for_status()
+        try:
+            data = res.json()
+        except Exception:
+            data = {}
+        if isinstance(data, dict) and isinstance(data.get("state"), dict):
+            _REMOTE_STATE_CACHE = data["state"]
+        elif _REMOTE_STATE_CACHE is not None:
+            _REMOTE_STATE_CACHE.update({k: v for k, v in payload.items() if k != "expected_version"})
+            if "version" in data:
+                _REMOTE_STATE_CACHE["version"] = data["version"]
+        return
+    raise RuntimeError("Nie udało się zapisać stanu D1 po konfliktach wersji (409)")
 
 
 def source_label(kind: str, name: str) -> str:
@@ -856,7 +889,8 @@ def send_media(
     posted_history: list,
 ) -> bool:
     """Wysyła nowe media wyłącznie jako załączniki (bez fallbacku do surowego linku Reddit)."""
-    attachments, new_keys = [], []
+    # Każdy element: (discord_file, keys) — klucze oznaczamy dopiero po udanej paczce
+    items: list[tuple] = []
     for i, url in enumerate(urls):
         media_key = normalized_media_url(url)
         url_key = f"url:{media_key}" if media_key else ""
@@ -864,7 +898,6 @@ def send_media(
             continue
         data = download_file_within_limit(url)
         if not data:
-            # Nie wrzucaj martwego / niedostępnego i.redd.it jako samego linku
             print(f"Pominięto niedostępne media: {url[:120]}")
             continue
         hash_key = media_hash_key(data)
@@ -886,33 +919,39 @@ def send_media(
             label = (perceptual_keys[0] if perceptual_keys else hash_key)[:48]
             print(f"Pominięto duplikat obrazu/pliku: {label}…")
             continue
-        attachments.append(media_file(url, data, f"{name_prefix}_{i + 1}"))
-        new_keys.append(hash_key)
-        new_keys.extend(perceptual_keys)
+        keys = [hash_key, *perceptual_keys]
         if url_key:
-            new_keys.append(url_key)
+            keys.append(url_key)
+        items.append((media_file(url, data, f"{name_prefix}_{i + 1}"), keys))
 
-    if not attachments:
+    if not items:
         return False
 
-    batches, current, size = [], [], 0
-    for file in attachments:
+    batches: list[list[tuple]] = []
+    current: list[tuple] = []
+    size = 0
+    for item in items:
+        file = item[0]
         if current and (len(current) == MAX_FILES_PER_MESSAGE or size + len(file[1]) > MAX_UPLOAD_BYTES):
             batches.append(current)
             current, size = [], 0
-        current.append(file)
+        current.append(item)
         size += len(file[1])
     if current:
         batches.append(current)
 
-    ok = False
+    any_ok = False
     for idx, batch in enumerate(batches):
-        ok = post_to_discord(channel_id, header if idx == 0 else "", files=batch, embeds=False) or ok
+        files = [file for file, _keys in batch]
+        ok = post_to_discord(channel_id, header if idx == 0 else "", files=files, embeds=False)
+        if ok:
+            any_ok = True
+            batch_keys = [k for _file, keys in batch for k in keys]
+            mark_posted(batch_keys, posted_ids, posted_history)
+        else:
+            print(f"Nieudana paczka załączników {idx + 1}/{len(batches)} — tych mediów nie oznaczam jako wysłane")
         time.sleep(1)
-
-    if ok:
-        mark_posted(new_keys, posted_ids, posted_history)
-    return ok
+    return any_ok
 
 
 def send_redgifs(
@@ -941,11 +980,11 @@ def send_redgifs(
         mark_posted([gif_key, hash_key, *perceptual_keys], posted_ids, posted_history)
         print(f"Pominięto duplikat wideo RedGifs: {gif_id}")
         return False
-    # Zaznacz przed uploadem — przy kolejnym runie ten sam proces nie wyśle 2×
-    mark_posted([gif_key, hash_key, *perceptual_keys], posted_ids, posted_history)
     ok = post_to_discord(channel_id, header, files=[(f"{gif_id}.mp4", video_bytes, "video/mp4")], embeds=False)
-    if not ok:
-        print(f"Upload RedGifs nieudany (zostawiam w historii, żeby nie spamować): {gif_id}")
+    if ok:
+        mark_posted([gif_key, hash_key, *perceptual_keys], posted_ids, posted_history)
+    else:
+        print(f"Upload RedGifs nieudany (nie oznaczam — spróbuje ponownie): {gif_id}")
     return ok
 
 

@@ -1,5 +1,34 @@
 /** Dostęp do D1 — wzorzec jak daily-tasks / member-verify. */
 
+const MAX_HISTORY = 20000;
+const MEDIA_PREFIXES = ["url:", "sha256:", "dhash:", "ahash:", "vhash:", "redgifs:"];
+
+function uniqueKeys(items) {
+  const out = [];
+  const seen = new Set();
+  for (const item of items || []) {
+    if (typeof item !== "string" || seen.has(item)) continue;
+    seen.add(item);
+    out.push(item);
+  }
+  return out;
+}
+
+function isMediaKey(key) {
+  return typeof key === "string" && MEDIA_PREFIXES.some((p) => key.startsWith(p));
+}
+
+/** Jak bot.trim_posted_history — chroni klucze mediów. */
+export function trimPostedHistory(historyList, limit = MAX_HISTORY) {
+  const items = uniqueKeys(historyList);
+  if (items.length <= limit) return items;
+  const media = items.filter(isMediaKey);
+  const other = items.filter((k) => !isMediaKey(k));
+  const mediaBudget = Math.min(media.length, Math.max(Math.floor(limit / 2), limit - other.length));
+  const otherBudget = limit - mediaBudget;
+  return other.slice(-otherBudget).concat(media.slice(-mediaBudget));
+}
+
 export class Store {
   constructor(db) {
     this.db = db;
@@ -33,6 +62,12 @@ export class Store {
       key,
       JSON.stringify(value),
     );
+  }
+
+  async getVersion() {
+    const v = await this.getMeta("version", 0);
+    const n = Number(v);
+    return Number.isFinite(n) ? n : 0;
   }
 
   async listSources() {
@@ -82,12 +117,13 @@ export class Store {
   }
 
   async exportState() {
-    const [sources, posted, rotation, schedule, repository] = await Promise.all([
+    const [sources, posted, rotation, schedule, repository, version] = await Promise.all([
       this.listSources(),
       this.getMeta("posted", []),
       this.getMeta("rotation", { next_index: 0 }),
       this.getMeta("schedule", null),
       this.getMeta("repository", null),
+      this.getVersion(),
     ]);
     return {
       sources,
@@ -95,6 +131,7 @@ export class Store {
       rotation: rotation && typeof rotation === "object" ? rotation : { next_index: 0 },
       schedule,
       repository,
+      version,
     };
   }
 
@@ -110,7 +147,7 @@ export class Store {
       }
     }
     if (Array.isArray(payload.posted)) {
-      await this.setMeta("posted", payload.posted);
+      await this.setMeta("posted", trimPostedHistory(payload.posted));
     }
     if (payload.rotation && typeof payload.rotation === "object") {
       await this.setMeta("rotation", payload.rotation);
@@ -118,17 +155,38 @@ export class Store {
     if (payload.schedule && typeof payload.schedule === "object") {
       await this.setMeta("schedule", payload.schedule);
     }
+    const version = (await this.getVersion()) + 1;
+    await this.setMeta("version", version);
+    return { version };
   }
 
-  async putBotState({ posted, rotation, schedule }) {
-    if (Array.isArray(posted)) {
-      await this.setMeta("posted", posted);
+  /**
+   * Zapis z bota: merge posted (union) + OCC na expected_version.
+   * @returns {{ conflict: true, state }} | {{ conflict: false, version, state }}
+   */
+  async putBotState(payload) {
+    const currentVersion = await this.getVersion();
+    if (
+      payload.expected_version != null &&
+      Number(payload.expected_version) !== Number(currentVersion)
+    ) {
+      return { conflict: true, state: await this.exportState() };
     }
-    if (rotation && typeof rotation === "object") {
-      await this.setMeta("rotation", rotation);
+
+    if (Array.isArray(payload.posted)) {
+      const existing = await this.getMeta("posted", []);
+      const merged = trimPostedHistory([...(Array.isArray(existing) ? existing : []), ...payload.posted]);
+      await this.setMeta("posted", merged);
     }
-    if (schedule && typeof schedule === "object") {
-      await this.setMeta("schedule", schedule);
+    if (payload.rotation && typeof payload.rotation === "object") {
+      await this.setMeta("rotation", payload.rotation);
     }
+    if (payload.schedule && typeof payload.schedule === "object") {
+      await this.setMeta("schedule", payload.schedule);
+    }
+
+    const version = currentVersion + 1;
+    await this.setMeta("version", version);
+    return { conflict: false, version, state: await this.exportState() };
   }
 }

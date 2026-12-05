@@ -13,7 +13,8 @@ on:
         required: false
 
 concurrency:
-  group: reddit-to-discord-feed
+  # Wspólna grupa ze cleanup — unikamy równoległego zapisu stanu D1
+  group: discord-pull-state
   cancel-in-progress: false
 
 permissions:

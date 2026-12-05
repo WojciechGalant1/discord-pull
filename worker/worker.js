@@ -99,13 +99,17 @@ async function handleState(request, env) {
     if (!body || typeof body !== "object") {
       return json({ error: "invalid json" }, 400);
     }
-    // Pełny import (migracja) albo zapis z bota (posted/rotation/schedule)
+    // Pełny import (migracja) — bez OCC; zapis bota — merge posted + expected_version
     if (Array.isArray(body.sources) || body.repository != null) {
-      await db.importState(body);
-    } else {
-      await db.putBotState(body);
+      const result = await db.importState(body);
+      const state = await db.exportState();
+      return json({ ok: true, version: result.version, state });
     }
-    return json({ ok: true });
+    const result = await db.putBotState(body);
+    if (result.conflict) {
+      return json({ error: "version_conflict", state: result.state }, 409);
+    }
+    return json({ ok: true, version: result.version, state: result.state });
   }
 
   return json({ error: "method not allowed" }, 405);

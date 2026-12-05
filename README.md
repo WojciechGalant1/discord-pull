@@ -210,8 +210,8 @@ Autoryzacja: nagłówek `Authorization: Bearer STATE_SECRET`.
 
 | Metoda | Opis |
 |---|---|
-| `GET /state` | `{ sources, posted, rotation, schedule, repository }` |
-| `PUT /state` | Zapis `posted` / `rotation` / `schedule` albo pełny import (`sources` + …) |
+| `GET /state` | `{ sources, posted, rotation, schedule, repository, version }` |
+| `PUT /state` | Zapis bota: merge `posted` (suma zbiorów) + `expected_version` (OCC). Konflikt → **409** + aktualny `state`. Pełny import: pole `sources` / `repository`. |
 
 ## Deduplikacja
 
