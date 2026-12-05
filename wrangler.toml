@@ -7,7 +7,7 @@ compatibility_date = "2025-01-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "discord-pull"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
+database_id = "576ffcd1-a01d-4ec7-947f-543f5acf7f57"
 
 [triggers]
 crons = ["*/10 * * * *"]

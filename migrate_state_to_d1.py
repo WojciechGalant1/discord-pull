@@ -1,10 +1,9 @@
 """
 Jednorazowa migracja lokalnych plików JSON → Cloudflare D1 przez Worker /state.
 
-  $env:STATE_API_URL = "https://discord-pull.TWOJE_KONTO.workers.dev"
-  $env:STATE_SECRET = "..."
   python migrate_state_to_d1.py
 
+Czyta STATE_API_URL / STATE_SECRET z środowiska albo z lokalnego .dev.vars.
 Wczytuje sources.json, posted.json, rotation.json, schedule.json z katalogu skryptu.
 """
 from __future__ import annotations
@@ -19,6 +18,21 @@ import requests
 ROOT = Path(__file__).resolve().parent
 
 
+def load_dev_vars():
+    path = ROOT / ".dev.vars"
+    if not path.exists():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
 def load(name: str, default):
     path = ROOT / name
     if not path.exists():
@@ -28,10 +42,11 @@ def load(name: str, default):
 
 
 def main():
+    load_dev_vars()
     base = (os.environ.get("STATE_API_URL") or "").rstrip("/")
     secret = (os.environ.get("STATE_SECRET") or "").strip()
     if not base or not secret:
-        sys.exit("Ustaw STATE_API_URL i STATE_SECRET")
+        sys.exit("Brak STATE_API_URL / STATE_SECRET (środowisko albo .dev.vars)")
 
     sources_file = load("sources.json", {})
     payload = {
