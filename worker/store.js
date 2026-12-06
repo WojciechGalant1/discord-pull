@@ -178,9 +178,18 @@ export class Store {
       return { conflict: true, state: await this.exportState() };
     }
 
-    if (Array.isArray(payload.posted)) {
+    // posted_add (preferowane) lub posted — zawsze union z istniejącą historią (delta z bota)
+    const additions = Array.isArray(payload.posted_add)
+      ? payload.posted_add
+      : Array.isArray(payload.posted)
+        ? payload.posted
+        : null;
+    if (additions) {
       const existing = await this.getMeta("posted", []);
-      const merged = trimPostedHistory([...(Array.isArray(existing) ? existing : []), ...payload.posted]);
+      const merged = trimPostedHistory([
+        ...(Array.isArray(existing) ? existing : []),
+        ...additions,
+      ]);
       await this.setMeta("posted", merged);
     }
     if (payload.rotation && typeof payload.rotation === "object") {

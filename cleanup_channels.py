@@ -137,13 +137,14 @@ def fingerprint_message(msg: dict) -> set[str]:
         url = att.get("url") or att.get("proxy_url")
         if not url:
             continue
-        data = download_file_within_limit(url)
-        if data:
+        downloaded = download_file_within_limit(url)
+        if downloaded:
+            data, dl_ctype = downloaded
             keys.update(
                 media_fingerprint_keys(
                     data,
                     name=att.get("filename") or url,
-                    content_type=att.get("content_type") or "",
+                    content_type=att.get("content_type") or dl_ctype or "",
                     source_url=url,
                 )
             )
@@ -331,10 +332,12 @@ def seed_posted(keys: set[str]) -> int:
 
         existing = list(fetch_remote_state(force=True).get("posted") or [])
         before = len(existing)
-        merged = trim_posted_history(existing + sorted(keys))
-        push_remote_state(posted=merged)
-        print(f"D1 posted: {before} → {len(merged)} (+{max(0, len(merged) - before)} netto po trim)")
-        return max(0, len(merged) - before)
+        existing_set = set(existing)
+        delta = [k for k in sorted(keys) if k not in existing_set]
+        if delta:
+            push_remote_state(posted_add=delta)
+        print(f"D1 posted: +{len(delta)} nowych kluczy (było {before})")
+        return len(delta)
 
     path = Path(__file__).resolve().parent / STATE_FILE
     try:
@@ -345,7 +348,9 @@ def seed_posted(keys: set[str]) -> int:
         existing = []
     before = len(existing)
     merged = trim_posted_history(existing + sorted(keys))
-    path.write_text(json.dumps(merged), encoding="utf-8")
+    from bot import write_json_atomic
+
+    write_json_atomic(str(path), merged)
     added = len(merged) - before
     print(f"posted.json: {before} → {len(merged)} (+{max(0, added)} netto po trim)")
     return max(0, added)
