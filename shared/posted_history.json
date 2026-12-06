@@ -1,4 +1,4 @@
 {
-  "max_history": 20000,
+  "max_history": 40000,
   "media_key_prefixes": ["url:", "sha256:", "dhash:", "ahash:", "vhash:", "redgifs:"]
 }

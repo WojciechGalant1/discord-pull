@@ -249,28 +249,55 @@ def video_perceptual_keys(video_bytes: bytes) -> list[str]:
     return []
 
 
+def _frame_distance(a: str, b: str) -> int | None:
+    if not a or not b or len(a) != len(b):
+        return None
+    try:
+        return (int(a, 16) ^ int(b, 16)).bit_count()
+    except ValueError:
+        return None
+
+
+def _vhash_frame_hits(mine: list[str], theirs: list[str], max_dist: int) -> int:
+    """Ile klatek z `mine` ma odpowiednik w `theirs` (bez wymagania tej samej pozycji).
+
+    Re-upload / inny wycinek tego samego filmu ma inne 10%/50%/90%, więc zip po indeksie
+    przepuszczał duplikaty między niszami RedGifs na ten sam kanał.
+    """
+    used: set[int] = set()
+    hits = 0
+    for a in mine:
+        if not a:
+            continue
+        best_i: int | None = None
+        best_dist = max_dist + 1
+        for i, b in enumerate(theirs):
+            if i in used:
+                continue
+            dist = _frame_distance(a, b)
+            if dist is not None and dist < best_dist:
+                best_dist = dist
+                best_i = i
+        if best_i is not None and best_dist <= max_dist:
+            used.add(best_i)
+            hits += 1
+    return hits
+
+
 def video_is_known(vkey: str, posted_ids: set) -> bool:
-    """Duplikat wideo tylko gdy ≥ VIDEO_MIN_FRAME_MATCHES pozycji pasuje do jednego vhash:."""
+    """Duplikat wideo gdy ≥ VIDEO_MIN_FRAME_MATCHES klatek pasuje do jednego vhash: (kolejność dowolna)."""
     if not isinstance(vkey, str) or not vkey.startswith("vhash:"):
         return False
     if vkey in posted_ids:
         return True
-    mine = vkey[6:].split(".")
+    mine = [p for p in vkey[6:].split(".") if p]
+    if len(mine) < VIDEO_MIN_FRAME_MATCHES:
+        return False
     for existing in posted_ids:
         if not isinstance(existing, str) or not existing.startswith("vhash:"):
             continue
-        theirs = existing[6:].split(".")
-        hits = 0
-        for a, b in zip(mine, theirs):
-            if not a or not b or len(a) != len(b):
-                continue
-            try:
-                dist = (int(a, 16) ^ int(b, 16)).bit_count()
-            except ValueError:
-                continue
-            if dist <= VIDEO_DHASH_MAX_DISTANCE:
-                hits += 1
-        if hits >= VIDEO_MIN_FRAME_MATCHES:
+        theirs = [p for p in existing[6:].split(".") if p]
+        if _vhash_frame_hits(mine, theirs, VIDEO_DHASH_MAX_DISTANCE) >= VIDEO_MIN_FRAME_MATCHES:
             return True
     return False
 

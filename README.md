@@ -226,7 +226,7 @@ Bot unika ponownego wysłania tego samego materiału (także gdy kilka źródeł
 
 Warianty z dużym znakiem wodnym albo napisami zwykle **nie** są łączone (bezpieczniej przepuścić niż usunąć inny materiał).
 
-**Historia `posted`:** limit ilościowy `MAX_HISTORY` (domyślnie 20 000), **bez TTL**. Przy przycinaniu najpierw wypadają gołe ID postów; dłużej zostają klucze `url:` / `sha256:` / `dhash:` / `vhash:` / `redgifs:`.
+**Historia `posted`:** limit ilościowy `MAX_HISTORY` (domyślnie 40 000), **bez TTL**. Przy przycinaniu najpierw wypadają gołe ID postów; dłużej zostają klucze `url:` / `sha256:` / `dhash:` / `vhash:` / `redgifs:`.
 
 ## Narzędzia
 

@@ -1241,10 +1241,12 @@ def main():
         chosen = [s for s in sources if source_label(s[0], s[1]).lower() == ONLY_SOURCE.lower()]
         if not chosen:
             print(f"Źródła {ONLY_SOURCE} nie ma na liście.")
+        index = 0 if fresh_state else load_rotation_index() % len(sources)
         for source in chosen:
             print(f"Na żądanie (/post): {ONLY_SOURCE} → kanał {source[2]}")
             process_source(source, posted_ids, posted_history)
-        save_progress(posted_history)
+        # Odśwież last_run w schedule — inaczej /when krzyczy mimo udanego /post
+        save_progress(posted_history, schedule=build_schedule(sources, index))
         return
 
     index = 0 if fresh_state else load_rotation_index() % len(sources)
@@ -1252,11 +1254,10 @@ def main():
         print(f"Kolejka: {source_label(*sources[index][:2])} ({index + 1}/{len(sources)})")
         process_source(sources[index], posted_ids, posted_history)
 
-        # Zapis po każdym źródle, żeby przerwany przebieg nie zgubił tego, co już wysłano
+        # Zapis po każdym źródle (+ schedule/last_run), żeby przerwany run nie zostawiał
+        # /when z komunikatem „bot nie działał od X dni” mimo wysłanych postów.
         index = (index + 1) % len(sources)
-        save_progress(posted_history, index)
-
-    save_progress(posted_history, index, build_schedule(sources, index))
+        save_progress(posted_history, index, build_schedule(sources, index))
 
 
 if __name__ == "__main__":
