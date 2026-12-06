@@ -4,6 +4,7 @@
 // Vars: GITHUB_REPO
 
 import { Store } from "./store.js";
+import { handleDedupApi } from "./dedup.js";
 
 const EPHEMERAL = 64;
 const DEFAULT_INTERVAL_MINUTES = 10;
@@ -15,6 +16,13 @@ export default {
 
     if (url.pathname === "/state" || url.pathname === "/state/") {
       return handleState(request, env);
+    }
+
+    if (url.pathname.startsWith("/v1/fp")) {
+      if (!stateAuthorized(request, env)) {
+        return json({ error: "unauthorized" }, 401);
+      }
+      return handleDedupApi(request, env, store(env));
     }
 
     if (request.method === "GET") {

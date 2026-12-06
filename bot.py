@@ -840,7 +840,13 @@ def message_header() -> str:
     return ""
 
 
-def post_to_discord(channel_id: str, content: str, files: list[tuple] | None = None, embeds: bool = True) -> bool:
+def post_to_discord(
+    channel_id: str,
+    content: str,
+    files: list[tuple] | None = None,
+    embeds: bool = True,
+) -> tuple[bool, str | None, int | None]:
+    """Zwraca (ok, message_id|None, http_status|None)."""
     # Tytuły postów pochodzą od obcych osób, więc pingować wolno wyłącznie skonfigurowaną rolę (bez @everyone itp.)
     payload = {
         "content": content,
@@ -850,25 +856,33 @@ def post_to_discord(channel_id: str, content: str, files: list[tuple] | None = N
         # Linki w opisach (np. reklamy twórców na RedGifs) dokładałyby podgląd jako drugi obrazek lub film
         payload["flags"] = SUPPRESS_EMBEDS
     path = f"/channels/{channel_id}/messages"
-    if files:
-        r = discord_api(
-            "POST",
-            path,
-            data={"payload_json": json.dumps(payload)},
-            files={f"files[{i}]": file for i, file in enumerate(files)},
-            timeout=60,
-        )
-    else:
-        r = discord_api("POST", path, json=payload)
+    try:
+        if files:
+            r = discord_api(
+                "POST",
+                path,
+                data={"payload_json": json.dumps(payload)},
+                files={f"files[{i}]": file for i, file in enumerate(files)},
+                timeout=60,
+            )
+        else:
+            r = discord_api("POST", path, json=payload)
+    except requests.RequestException as err:
+        print(f"Błąd sieci przy wysyłce na Discorda: {err}")
+        return False, None, None
 
     if r.status_code == 200:
-        return True
+        try:
+            mid = str((r.json() or {}).get("id") or "") or None
+        except Exception:
+            mid = None
+        return True, mid, 200
     if r.status_code in (403, 404):
         print(f"Bot nie może pisać na kanale {channel_id} (HTTP {r.status_code}): sprawdź, czy kanał istnieje "
               "i czy bot ma uprawnienia Wysyłanie wiadomości i Załączanie plików.")
     else:
         print(f"Błąd wysyłki na Discorda: HTTP {r.status_code} - {r.text[:200]}")
-    return False
+    return False, None, r.status_code
 
 
 def media_file(url: str, data: bytes, fallback_name: str, *, kind: str = "image") -> tuple:
@@ -881,6 +895,196 @@ def media_file(url: str, data: bytes, fallback_name: str, *, kind: str = "image"
         ext = ".jpg"
         name = f"{fallback_name}{ext}"
     return name, data, MEDIA_TYPES[ext]
+
+
+def _json_dup_skip(keys: list[str], posted_ids: set) -> bool:
+    hash_key = next((k for k in keys if k.startswith("sha256:")), None)
+    perceptual_keys = [k for k in keys if k.startswith(("dhash:", "vhash:"))]
+    if hash_key and hash_key in posted_ids:
+        return True
+    return perceptual_keys_known(perceptual_keys, posted_ids)
+
+
+def _publish_files_dedup(
+    channel_id: str,
+    header: str,
+    files: list[tuple],
+    keys: list[str],
+    posted_ids: set,
+    posted_history: list,
+    *,
+    source_label: str = "",
+    extra_exact: list[str] | None = None,
+) -> SendResult:
+    """Jedna paczka plików: opcjonalnie claim D1 → lease → send → finalize."""
+    from dedup_client import (
+        classify_discord_error,
+        get_dedup_client,
+        keys_from_fingerprint_list,
+        new_lease_owner,
+        new_operation_id,
+        perceptual_payload,
+        request_hash_for_claim,
+        use_d1_decisions,
+    )
+
+    all_keys = list(dict.fromkeys([*(extra_exact or []), *keys]))
+    json_skip = _json_dup_skip(all_keys, posted_ids)
+    client = get_dedup_client()
+
+    if json_skip and not use_d1_decisions():
+        mark_posted(exact_media_keys(all_keys), posted_ids, posted_history)
+        print(f"Pominięto duplikat (json): {(exact_media_keys(all_keys) or all_keys)[0][:48]}…")
+        return SendResult(success=False, complete=True)
+
+    if not client:
+        if json_skip:
+            mark_posted(exact_media_keys(all_keys), posted_ids, posted_history)
+            return SendResult(success=False, complete=True)
+        ok, _mid, _st = post_to_discord(channel_id, header, files=files, embeds=False)
+        if ok:
+            mark_posted(all_keys, posted_ids, posted_history)
+            return SendResult(success=True, complete=True)
+        return SendResult(success=False, complete=False)
+
+    exact = keys_from_fingerprint_list(all_keys)
+    if not exact:
+        ok, mid, st = post_to_discord(channel_id, header, files=files, embeds=False)
+        if ok:
+            mark_posted(all_keys, posted_ids, posted_history)
+            return SendResult(success=True, complete=True)
+        kind = classify_discord_error(st, after_send=True)
+        return SendResult(success=False, complete=(kind == "hard_fail"))
+
+    op_id = new_operation_id()
+    claim = client.claim(op_id, exact, str(channel_id), claimed_by=f"bot:{os.environ.get('GITHUB_RUN_ID', 'local')}")
+    req_hash = claim.get("request_hash") or request_hash_for_claim(exact, str(channel_id), None)
+
+    d1_blocks = False
+    if not claim.get("ok"):
+        err = claim.get("error")
+        if err in ("exact_exists", "claim_conflict", "identity_conflict"):
+            d1_blocks = True
+            client.decision(
+                operation_id=op_id,
+                decision="skip",
+                decision_tier="exact",
+                reject_reason=err,
+                channel_id=str(channel_id),
+            )
+            client.remember_exact(exact, media_id=claim.get("media_id"))
+            print(f"D1 skip ({err}): {exact[0]['type']}:{exact[0]['value'][:32]}…")
+        else:
+            print(f"D1 claim error: {claim} — fallback json")
+
+    if use_d1_decisions() and d1_blocks:
+        mark_posted(exact_media_keys(all_keys), posted_ids, posted_history)
+        return SendResult(success=False, complete=True)
+    if (not use_d1_decisions()) and json_skip:
+        if claim.get("ok"):
+            client.release(op_id, req_hash)
+        mark_posted(exact_media_keys(all_keys), posted_ids, posted_history)
+        if d1_blocks != json_skip:
+            print(f"shadow divergence: json_skip={json_skip} d1_blocks={d1_blocks}")
+        return SendResult(success=False, complete=True)
+    if not use_d1_decisions() and d1_blocks and not json_skip:
+        print("shadow: D1 would skip but json allows — publishing (shadow)")
+        if claim.get("ok"):
+            client.release(op_id, req_hash)
+        # fall through to json publish without D1 claim
+        ok, mid, st = post_to_discord(channel_id, header, files=files, embeds=False)
+        if ok:
+            mark_posted(all_keys, posted_ids, posted_history)
+            return SendResult(success=True, complete=True)
+        return SendResult(success=False, complete=False)
+
+    if not claim.get("ok"):
+        # claim failed for non-block reason — publish via json path
+        ok, mid, st = post_to_discord(channel_id, header, files=files, embeds=False)
+        if ok:
+            mark_posted(all_keys, posted_ids, posted_history)
+            return SendResult(success=True, complete=True)
+        return SendResult(success=False, complete=False)
+
+    media_id = claim.get("media_id")
+    owner = new_lease_owner()
+    lease = client.acquire_lease(str(channel_id), owner)
+    lease_version = lease.get("lease_version") if lease.get("ok") else None
+
+    # Perceptual vs local posted_ids (and D1 would use cache later); keep json check for strong match
+    perceptual_keys = [k for k in all_keys if k.startswith(("dhash:", "vhash:"))]
+    if perceptual_keys_known(perceptual_keys, posted_ids):
+        client.release(op_id, req_hash)
+        client.remember_exact(exact, media_id=media_id)
+        client.decision(
+            operation_id=op_id,
+            media_id=media_id,
+            decision="skip",
+            decision_tier="perceptual",
+            reject_reason="perceptual_match",
+            channel_id=str(channel_id),
+        )
+        mark_posted(exact_media_keys(all_keys), posted_ids, posted_history)
+        if lease.get("ok") and lease_version is not None:
+            client.release_lease(str(channel_id), owner, int(lease_version))
+        print("Pominięto duplikat perceptual — release claim, exact only")
+        return SendResult(success=False, complete=True)
+
+    nonce = op_id.replace("-", "")[:32]
+    client.begin_publish(op_id, req_hash, discord_nonce=nonce)
+    # Marker operation w treści (niewidoczny dla oka: zero-width nie — użyj krótkiego komentarza na końcu headera)
+    content = header
+    if content:
+        content = f"{content}\n-# op:{nonce}"
+    else:
+        content = f"-# op:{nonce}"
+
+    ok, message_id, status = post_to_discord(channel_id, content, files=files, embeds=False)
+    perc, frames = perceptual_payload(all_keys)
+
+    if ok and message_id:
+        client.finalize(
+            operation_id=op_id,
+            request_hash=req_hash,
+            outcome="published",
+            channel_id=str(channel_id),
+            discord_message_id=message_id,
+            source_label=source_label,
+            lease_owner=owner if lease.get("ok") else None,
+            lease_version=int(lease_version) if lease_version is not None else None,
+            perceptual=perc,
+            vhash_frames=frames,
+        )
+        mark_posted(all_keys, posted_ids, posted_history)
+        if lease.get("ok") and lease_version is not None:
+            client.release_lease(str(channel_id), owner, int(lease_version))
+        return SendResult(success=True, complete=True)
+
+    kind = classify_discord_error(status, after_send=True)
+    if kind == "ambiguous" or (not ok and status is None):
+        client.finalize(
+            operation_id=op_id,
+            request_hash=req_hash,
+            outcome="uncertain",
+            channel_id=str(channel_id),
+            lease_owner=owner if lease.get("ok") else None,
+            lease_version=int(lease_version) if lease_version is not None else None,
+        )
+        print(f"Discord ambiguous — operation {op_id} → uncertain (no republish yet)")
+        if lease.get("ok") and lease_version is not None:
+            client.release_lease(str(channel_id), owner, int(lease_version))
+        return SendResult(success=False, complete=False)
+
+    client.finalize(
+        operation_id=op_id,
+        request_hash=req_hash,
+        outcome="hard_fail",
+        channel_id=str(channel_id),
+    )
+    if lease.get("ok") and lease_version is not None:
+        client.release_lease(str(channel_id), owner, int(lease_version))
+    print(f"Upload nieudany (hard_fail) — claim released")
+    return SendResult(success=False, complete=False)
 
 
 def send_media(
@@ -928,11 +1132,15 @@ def send_media(
                 mark_posted([url_key], posted_ids, posted_history)
             continue
         keys = media_fingerprint_keys(data, name=url, content_type=content_type, source_url=url)
-        hash_key = next(k for k in keys if k.startswith("sha256:"))
-        perceptual_keys = [k for k in keys if k.startswith(("dhash:", "vhash:"))]
-        if hash_key in posted_ids or perceptual_keys_known(perceptual_keys, posted_ids):
+        if _json_dup_skip(keys, posted_ids):
+            # Soft-skip: tylko exact (bez dryfu perceptual)
             mark_posted(exact_media_keys(keys), posted_ids, posted_history)
-            label = (perceptual_keys[0] if perceptual_keys else hash_key)[:48]
+            from dedup_client import get_dedup_client, keys_from_fingerprint_list
+
+            client = get_dedup_client()
+            if client:
+                client.remember_exact(keys_from_fingerprint_list(keys))
+            label = next((k for k in keys if k.startswith(("dhash:", "vhash:", "sha256:"))), keys[0])[:48]
             print(f"Pominięto duplikat obrazu/pliku: {label}…")
             soft_skips += 1
             continue
@@ -964,14 +1172,21 @@ def send_media(
     all_batches_ok = True
     for idx, batch in enumerate(batches):
         files = [file for file, _keys in batch]
-        ok = post_to_discord(channel_id, header if idx == 0 else "", files=files, embeds=False)
-        if ok:
+        batch_keys = [k for _file, keys in batch for k in keys]
+        result = _publish_files_dedup(
+            channel_id,
+            header if idx == 0 else "",
+            files,
+            batch_keys,
+            posted_ids,
+            posted_history,
+        )
+        if result.success:
             any_ok = True
-            batch_keys = [k for _file, keys in batch for k in keys]
-            mark_posted(batch_keys, posted_ids, posted_history)
         else:
-            all_batches_ok = False
-            print(f"Nieudana paczka załączników {idx + 1}/{len(batches)} — tych mediów nie oznaczam jako wysłane")
+            if not result.complete:
+                all_batches_ok = False
+                print(f"Nieudana paczka załączników {idx + 1}/{len(batches)}")
         time.sleep(1)
     return SendResult(success=any_ok, complete=all_batches_ok)
 
@@ -1001,18 +1216,26 @@ def send_redgifs(
     content_keys = media_fingerprint_keys(
         video_bytes, name=f"{gif_id}.mp4", content_type="video/mp4"
     )
-    perceptual_keys = [k for k in content_keys if k.startswith(("dhash:", "vhash:"))]
-    hash_key = next(k for k in content_keys if k.startswith("sha256:"))
-    if hash_key in posted_ids or perceptual_keys_known(perceptual_keys, posted_ids):
+    if _json_dup_skip([gif_key, *content_keys], posted_ids):
         mark_posted([gif_key, *exact_media_keys(content_keys)], posted_ids, posted_history)
+        from dedup_client import get_dedup_client, keys_from_fingerprint_list
+
+        client = get_dedup_client()
+        if client:
+            client.remember_exact(keys_from_fingerprint_list([gif_key, *content_keys]))
         print(f"Pominięto duplikat wideo RedGifs: {gif_id}")
         return SendResult(success=False, complete=True)
-    ok = post_to_discord(channel_id, header, files=[(f"{gif_id}.mp4", video_bytes, "video/mp4")], embeds=False)
-    if ok:
-        mark_posted([gif_key, *content_keys], posted_ids, posted_history)
-        return SendResult(success=True, complete=True)
-    print(f"Upload RedGifs nieudany (nie oznaczam — spróbuje ponownie): {gif_id}")
-    return SendResult(success=False, complete=False)
+
+    return _publish_files_dedup(
+        channel_id,
+        header,
+        [(f"{gif_id}.mp4", video_bytes, "video/mp4")],
+        content_keys,
+        posted_ids,
+        posted_history,
+        source_label=f"redgifs:{gif_id}",
+        extra_exact=[gif_key],
+    )
 
 
 def send_post(channel_id: str, post_data: dict, posted_ids: set, posted_history: list) -> SendResult:
@@ -1221,6 +1444,17 @@ def main():
         fetch_remote_state(force=True)
     else:
         print("Stan: lokalne pliki JSON (brak STATE_API_URL / STATE_SECRET)")
+
+    from dedup_client import DEDUP_BACKEND, get_dedup_client
+
+    print(f"DEDUP_BACKEND={DEDUP_BACKEND}")
+    dedup = get_dedup_client()
+    if dedup:
+        try:
+            exp = dedup.expire_pending()
+            print(f"D1 expire pending claims: {exp}")
+        except Exception as err:
+            print(f"D1 expire skipped: {err}")
 
     sources = load_sources()
     if not sources:

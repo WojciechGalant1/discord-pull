@@ -7,7 +7,7 @@ Jednorazowe czyszczenie kanałów discord-pull:
 Domyślnie dry-run. Usuwanie:  python cleanup_channels.py --apply
 Zakres: wszystkie channel_id z sources.json (wiadomości feed-bot / podanego autora).
 
-Token: DISCORD_TOKEN, albo domyślnie bot z dcInfo/main.py (bulk-roles z Manage Messages).
+Token: DISCORD_TOKEN / .dev.vars, albo ../dcInfo/main.py (TOKEN=).
 
   python cleanup_channels.py              # raport
   python cleanup_channels.py --apply      # usuwa
@@ -64,12 +64,36 @@ def resolve_token() -> str:
     token = (os.environ.get("DISCORD_TOKEN") or "").strip()
     if token:
         return token
-    main_py = Path(__file__).resolve().parent / "dcInfo" / "main.py"
-    text = main_py.read_text(encoding="utf-8")
-    m = re.search(r'TOKEN\s*=\s*"([^"]+)"', text)
-    if not m:
-        raise SystemExit("Brak DISCORD_TOKEN i nie znaleziono TOKEN w dcInfo/main.py")
-    return m.group(1)
+
+    # .dev.vars w katalogu discord-pull (jak bot.load_dev_vars)
+    root = Path(__file__).resolve().parent
+    dev_vars = root / ".dev.vars"
+    if dev_vars.is_file():
+        for raw in dev_vars.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            if key.strip() == "DISCORD_TOKEN":
+                token = value.strip().strip('"').strip("'")
+                if token:
+                    return token
+
+    # Lokalny token: discordBot/dcInfo/main.py (katalog nad discord-pull)
+    for candidate in (root / "dcInfo" / "main.py", root.parent / "dcInfo" / "main.py"):
+        if not candidate.is_file():
+            continue
+        text = candidate.read_text(encoding="utf-8")
+        m = re.search(r'TOKEN\s*=\s*"([^"]+)"', text)
+        if m:
+            return m.group(1)
+
+    raise SystemExit(
+        "Brak DISCORD_TOKEN. Ustaw w środowisku, np.\n"
+        '  $env:DISCORD_TOKEN = "TOKEN"\n'
+        "albo dopisz DISCORD_TOKEN=... do .dev.vars\n"
+        "albo TOKEN= w ../dcInfo/main.py"
+    )
 
 
 def channel_ids() -> list[str]:
@@ -356,10 +380,96 @@ def seed_posted(keys: set[str]) -> int:
     return max(0, added)
 
 
+def write_audit_csv(path: str, rows: list[dict]) -> None:
+    import csv
+
+    fields = ["channel_id", "message_a", "message_b", "kind", "distance", "key_a", "key_b", "label"]
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        for row in rows:
+            w.writerow({k: row.get(k, "") for k in fields})
+    print(f"audit CSV: {path} ({len(rows)} pairs)", flush=True)
+
+
+def audit_channel(channel_id: str, author_id: str, headers: dict, limit: int) -> list[dict]:
+    """Pary exact / near-dup bez usuwania — do ręcznego etykietowania."""
+    from media_dedup import dhash_distance, video_is_known
+
+    messages = fetch_author_messages(channel_id, author_id, headers, limit)
+    entries: list[tuple[str, set[str]]] = []
+    for msg in messages:
+        fps = fingerprint_message(msg)
+        if fps:
+            entries.append((msg["id"], fps))
+        time.sleep(0.05)
+
+    rows: list[dict] = []
+    for i, (ida, fa) in enumerate(entries):
+        for idb, fb in entries[i + 1 :]:
+            if fa & fb:
+                shared = sorted(fa & fb)[0]
+                rows.append(
+                    {
+                        "channel_id": channel_id,
+                        "message_a": ida,
+                        "message_b": idb,
+                        "kind": "exact",
+                        "distance": 0,
+                        "key_a": shared,
+                        "key_b": shared,
+                        "label": "",
+                    }
+                )
+                continue
+            # near dhash
+            da = [k for k in fa if k.startswith("dhash:")]
+            db = [k for k in fb if k.startswith("dhash:")]
+            best = None
+            for a in da:
+                for b in db:
+                    dist = dhash_distance(a, b)
+                    if dist is None:
+                        continue
+                    if best is None or dist < best[0]:
+                        best = (dist, a, b)
+            if best and best[0] <= 15:
+                rows.append(
+                    {
+                        "channel_id": channel_id,
+                        "message_a": ida,
+                        "message_b": idb,
+                        "kind": "dhash",
+                        "distance": best[0],
+                        "key_a": best[1],
+                        "key_b": best[2],
+                        "label": "",
+                    }
+                )
+            va = next((k for k in fa if k.startswith("vhash:")), None)
+            vb = [k for k in fb if k.startswith("vhash:")]
+            if va and vb and video_is_known(va, set(vb)):
+                rows.append(
+                    {
+                        "channel_id": channel_id,
+                        "message_a": ida,
+                        "message_b": idb,
+                        "kind": "vhash",
+                        "distance": "",
+                        "key_a": va[:48],
+                        "key_b": vb[0][:48],
+                        "label": "",
+                    }
+                )
+    return rows
+
+
 def main():
     parser = argparse.ArgumentParser(description="Cleanup duplicate / dead discord-pull messages")
     parser.add_argument("--apply", action="store_true", help="Really delete (default is dry-run)")
     parser.add_argument("--seed-posted", action="store_true", help="Write sha256/dhash/vhash/url keys into posted history")
+    parser.add_argument("--audit", action="store_true", help="Write near-dup pairs CSV (no delete)")
+    parser.add_argument("--audit-out", default="audit_pairs.csv", help="CSV path for --audit")
     parser.add_argument("--dups-only", action="store_true", help="Skip dead-link checks (faster for seed/dedup)")
     parser.add_argument("--max", type=int, default=400, help="Max feed-bot messages per channel")
     parser.add_argument("--channel", action="append", help="Only these channel IDs (repeatable)")
@@ -385,6 +495,16 @@ def main():
     channels = args.channel or channel_ids()
     print(f"Kanały: {len(channels)}", flush=True)
 
+    if args.audit:
+        audit_rows: list[dict] = []
+        for ch in channels:
+            try:
+                audit_rows.extend(audit_channel(ch, args.author, headers, args.max))
+            except Exception as e:
+                print(f"  BŁĄD audit #{ch}: {e}", flush=True)
+        write_audit_csv(args.audit_out, audit_rows)
+        return
+
     summary = []
     all_keys: set[str] = set()
     for ch in channels:
@@ -400,6 +520,17 @@ def main():
 
     if args.seed_posted and all_keys:
         seed_posted(all_keys)
+        try:
+            from dedup_client import get_dedup_client
+
+            client = get_dedup_client()
+            if client:
+                exact = sorted(k for k in all_keys if k.startswith(("sha256:", "url:", "redgifs:")))
+                print(f"D1 migrate seed exact keys: {len(exact)}", flush=True)
+                for i in range(0, len(exact), 500):
+                    print(client.migrate_posted(exact[i : i + 500]), flush=True)
+        except Exception as e:
+            print(f"D1 seed migrate skipped: {e}", flush=True)
 
     print("\n=== SUM ===")
     dups = sum(s.get("dup", 0) for s in summary)

@@ -4,3 +4,6 @@ __pycache__/
 .dev.vars
 .venv/
 dcInfo/
+audit_*.csv
+fixtures/dedup_raw/
+.dedup_cache/

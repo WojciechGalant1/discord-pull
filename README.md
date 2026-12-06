@@ -228,6 +228,32 @@ Warianty z dużym znakiem wodnym albo napisami zwykle **nie** są łączone (bez
 
 **Historia `posted`:** limit ilościowy `MAX_HISTORY` (domyślnie 40 000), **bez TTL**. Przy przycinaniu najpierw wypadają gołe ID postów; dłużej zostają klucze `url:` / `sha256:` / `dhash:` / `vhash:` / `redgifs:`.
 
+### Trwały indeks D1 (`DEDUP_BACKEND`)
+
+Obok JSON `meta.posted` jest indeks tabel (`media`, `exact_fingerprints`, `operations`, …) z atomowym **claim**, **lease per kanał**, stanami `publishing` / `uncertain` i API `/v1/fp/*`.
+
+| `DEDUP_BACKEND` | Zachowanie |
+|---|---|
+| `json` (domyślnie) | Jak wcześniej — tylko `posted` |
+| `shadow` | Decyzje D1 logowane; wysyłka wg JSON |
+| `d1` | Claim/exact z D1 blokuje publikację |
+
+```powershell
+# 1) Zastosuj schemat (tabele dedup)
+npx wrangler d1 execute discord-pull --remote --file=schema.sql
+npx wrangler deploy
+
+# 2) Migracja exact keys z JSON
+$env:DEDUP_BACKEND = "shadow"
+python migrate_posted_to_fp.py
+
+# 3) Seed z Discorda (fingerprinty + opcjonalnie D1)
+python cleanup_channels.py --seed-posted --dups-only
+python cleanup_channels.py --audit --audit-out audit_pairs.csv
+```
+
+Zmienna Actions: repo **Variables** → `DEDUP_BACKEND` = `shadow` albo `d1`.
+
 ## Narzędzia
 
 ### `cleanup_channels.py`
@@ -242,6 +268,7 @@ $env:DISCORD_TOKEN = "TOKEN"
 # $env:STATE_SECRET = "…"
 python cleanup_channels.py           # raport (dry-run)
 python cleanup_channels.py --apply   # usuwa
+python cleanup_channels.py --audit   # CSV par (gitignore: audit_*.csv)
 ```
 
 ```bash
@@ -255,9 +282,9 @@ python cleanup_channels.py --apply
 
 Albo na GitHubie: **Actions → Cleanup duplicate / dead posts** (input `apply` = `apply`, żeby kasować).
 
-### `migrate_state_to_d1.py`
+### `migrate_state_to_d1.py` / `migrate_posted_to_fp.py`
 
-Import lokalnych JSON do D1 przez `/state` (patrz [krok 5 instalacji](#5-migracja-starego-stanu-z-json-opcjonalnie)). Czyta też lokalne `.dev.vars`, jeśli istnieje.
+Import lokalnych JSON do D1 przez `/state` (patrz [krok 5 instalacji](#5-migracja-starego-stanu-z-json-opcjonalnie)). Czyta też lokalne `.dev.vars`, jeśli istnieje. `migrate_posted_to_fp.py` przenosi klucze exact do tabel fingerprintów.
 
 ## Aktualizacja z szablonu
 
