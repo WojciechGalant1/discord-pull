@@ -488,14 +488,13 @@ def save_rotation_index(index):
 def save_progress(history_list, index: int | None = None, schedule: dict | None = None):
     """Zapis posted jako delta (posted_add) + opcjonalnie rotation/schedule."""
     if use_remote_state():
-        from dedup_client import use_d1_decisions
-
         flushed = _POSTED_FLUSHED_KEYS if _POSTED_FLUSHED_KEYS is not None else set()
         delta = list(dict.fromkeys(k for k in history_list if k not in flushed))
-        # Przy DEDUP_BACKEND=d1 kanoniczny indeks to exact_fingerprints —
-        # nie pompowanie meta.posted (oszczędza darmowy limit zapisów D1).
+        # Również przy DEDUP_BACKEND=d1: meta.posted to jedyne miejsce z ID postów Reddita
+        # (crossposty, galerie) i siatka bezpieczeństwa, gdy claim D1 zawiedzie (quota / błąd
+        # sieci → wysyłka bez zapisu w exact_fingerprints). Koszt: kilka zapisów wiersza na run.
         push_remote_state(
-            posted_add=None if use_d1_decisions() else (delta if delta else None),
+            posted_add=delta if delta else None,
             rotation=rotation_payload(index) if index is not None else None,
             schedule=schedule,
         )
@@ -1105,7 +1104,15 @@ def _publish_files_dedup(
         return SendResult(success=False, complete=True)
 
     nonce = op_id.replace("-", "")[:32]
-    client.begin_publish(op_id, req_hash, discord_nonce=nonce)
+    bp = client.begin_publish(op_id, req_hash, discord_nonce=nonce)
+    if not bp.get("ok"):
+        # Bez przejścia do `publishing` nie wysyłamy — inaczej operacja zostałaby `pending`
+        # z wiadomością na Discordzie, a expire potraktowałby ją jak porzuconą.
+        print(f"D1 begin-publish nieudany ({bp.get('error')}) — release, spróbujemy później")
+        client.release(op_id, req_hash)
+        if lease.get("ok") and lease_version is not None:
+            client.release_lease(str(channel_id), owner, int(lease_version))
+        return SendResult(success=False, complete=False)
     # Marker operation w treści (niewidoczny dla oka: zero-width nie — użyj krótkiego komentarza na końcu headera)
     content = header
     if content:
@@ -1117,7 +1124,7 @@ def _publish_files_dedup(
     perc, frames = perceptual_payload(all_keys)
 
     if ok and message_id:
-        client.finalize(
+        fin = client.finalize(
             operation_id=op_id,
             request_hash=req_hash,
             outcome="published",
@@ -1129,6 +1136,10 @@ def _publish_files_dedup(
             perceptual=perc,
             vhash_frames=frames,
         )
+        if not fin.get("ok"):
+            # Klucze exact zostają w D1 (hold → po wygaśnięciu blokują jako exact_exists),
+            # perceptual trafia przynajmniej do meta.posted przez mark_posted poniżej.
+            print(f"Ostrzeżenie: D1 finalize published nieudany: {fin.get('error')} (op {op_id})")
         mark_posted(all_keys, posted_ids, posted_history)
         if lease.get("ok") and lease_version is not None:
             client.release_lease(str(channel_id), owner, int(lease_version))
@@ -1543,6 +1554,24 @@ def main():
         posted_history, posted_ids = [], set()
     else:
         posted_history, posted_ids = load_posted_history()
+
+    if dedup:
+        # Fingerprinty perceptual opublikowanych mediów z D1 → do porównań (tylko w pamięci,
+        # nie trafiają do posted_history). Bez tego re-uploady z nowym ID / innymi bajtami
+        # nie były wykrywane przy DEDUP_BACKEND=d1.
+        from dedup_client import load_perceptual_index
+
+        try:
+            t0 = time.time()
+            perc_keys = load_perceptual_index(dedup)
+            before = len(posted_ids)
+            posted_ids |= perc_keys
+            print(
+                f"D1 indeks perceptual: {len(perc_keys)} kluczy (+{len(posted_ids) - before} nowych) "
+                f"w {time.time() - t0:.1f}s"
+            )
+        except Exception as err:
+            print(f"Ostrzeżenie: nie wczytano indeksu perceptual z D1: {err}")
 
     # /post: tylko wybrane źródło, bez przesuwania kolejki
     if ONLY_SOURCE:

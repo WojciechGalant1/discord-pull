@@ -35,6 +35,13 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg
           pip install -r requirements.txt
+      # Indeks perceptual z D1 (dhash/vhash) — cache tylko przyspiesza, bot dociąga przyrost z D1
+      - name: Restore dedup cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .dedup_cache
+          key: dedup-perc-v1-${{ github.run_id }}
+          restore-keys: dedup-perc-v1-
       - name: Run script
         timeout-minutes: 8
         env:
@@ -45,4 +52,11 @@ jobs:
           ONLY_SOURCE: ${{ inputs.source }}
           # json (domyślne) | shadow (loguj D1, wysyłaj wg JSON) | d1 (D1 blokuje)
           DEDUP_BACKEND: ${{ vars.DEDUP_BACKEND || 'json' }}
+          DEDUP_CACHE_DIR: .dedup_cache
         run: python bot.py
+      - name: Save dedup cache
+        if: always() && hashFiles('.dedup_cache/**') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .dedup_cache
+          key: dedup-perc-v1-${{ github.run_id }}-${{ github.run_attempt }}

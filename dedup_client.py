@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 import uuid
 from typing import Any
 from urllib.parse import quote
@@ -122,16 +123,31 @@ class DedupClient:
             "User-Agent": "discord-pull-dedup",
         }
 
-    def _post(self, path: str, body: dict, timeout: int = 60) -> dict:
-        r = self.session.post(f"{self.base}{path}", headers=self._headers(), json=body, timeout=timeout)
-        try:
-            data = r.json()
-        except Exception:
-            data = {"ok": False, "error": "bad_json", "http_status": r.status_code, "text": r.text[:200]}
-        if not isinstance(data, dict):
-            data = {"ok": False, "error": "bad_json"}
-        data.setdefault("http_status", r.status_code)
-        return data
+    def _post(self, path: str, body: dict, timeout: int = 60, retries: int = 3) -> dict:
+        """POST z ponowieniami przy błędach sieci / 5xx.
+
+        Bezpieczne: operacje /v1/fp/* są idempotentne po operation_id (ten sam body przy retry).
+        """
+        last_exc: Exception | None = None
+        for attempt in range(retries):
+            try:
+                r = self.session.post(f"{self.base}{path}", headers=self._headers(), json=body, timeout=timeout)
+            except requests.RequestException as exc:
+                last_exc = exc
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            if r.status_code >= 500 and attempt + 1 < retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            try:
+                data = r.json()
+            except Exception:
+                data = {"ok": False, "error": "bad_json", "http_status": r.status_code, "text": r.text[:200]}
+            if not isinstance(data, dict):
+                data = {"ok": False, "error": "bad_json"}
+            data.setdefault("http_status", r.status_code)
+            return data
+        return {"ok": False, "error": "network", "reason": str(last_exc)[:200]}
 
     def _get(self, path: str, timeout: int = 30) -> dict:
         r = self.session.get(f"{self.base}{path}", headers=self._headers(), timeout=timeout)
@@ -231,6 +247,128 @@ class DedupClient:
 
     def expire_pending(self) -> dict:
         return self._post("/v1/fp/expire", {})
+
+    def list_perceptual(self, *, after_id: int | None = None, since: int = 0, limit: int = 10000) -> dict:
+        body: dict[str, Any] = {"type": "dhash", "algo": ALGO_DHASH, "limit": limit, "since_updated_at": since}
+        if after_id is not None:
+            body["after_id"] = after_id
+        return self._post("/v1/fp/perceptual/list", body, timeout=90)
+
+    def list_vhash_frames(self, *, after_id: int | None = None, since: int = 0, limit: int = 20000) -> dict:
+        body: dict[str, Any] = {"algo": ALGO_VHASH, "limit": limit, "since_created_at": since}
+        if after_id is not None:
+            body["after_id"] = after_id
+        return self._post("/v1/fp/vhash/list", body, timeout=90)
+
+
+# ---------------------------------------------------------------------------
+# Indeks perceptual z D1 (dhash obrazów + klatki vhash wideo)
+#
+# Bez tego przy DEDUP_BACKEND=d1 porównanie perceptual szło wyłącznie po meta.posted,
+# a fingerprinty zapisywane w finalize do perceptual_fingerprints / vhash_frame nigdy
+# nie były czytane → re-upload RedGifs (nowe ID, inne bajty) i przekodowane obrazy
+# przechodziły jako "nowe".
+#
+# Cache (.dedup_cache/, przywracany przez actions/cache) tylko przyspiesza: trzyma
+# kursory rowid i pobiera z D1 wyłącznie przyrost. Uszkodzony cache → pełne pobranie.
+# ---------------------------------------------------------------------------
+
+_CACHE_VERSION = 1
+
+
+def _cache_path() -> str:
+    d = os.environ.get("DEDUP_CACHE_DIR") or ".dedup_cache"
+    return os.path.join(d, "perceptual_index.json")
+
+
+def _load_cache() -> dict:
+    try:
+        with open(_cache_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and data.get("version") == _CACHE_VERSION:
+            data.setdefault("dhash", {})
+            data.setdefault("vhash", {})
+            return data
+    except Exception:
+        pass
+    return {"version": _CACHE_VERSION, "dhash_after": 0, "vhash_after": 0, "dhash": {}, "vhash": {}}
+
+
+def _save_cache(cache: dict) -> None:
+    path = _cache_path()
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cache, f, separators=(",", ":"))
+        os.replace(tmp, path)
+    except Exception as exc:
+        print(f"Ostrzeżenie: nie zapisano cache perceptual: {exc}")
+
+
+def _sync_rows(fetch, cursor_key: str, cache: dict, on_row) -> bool:
+    """Pobiera przyrost; True gdy Worker obsługuje kursor rowid (cache można zapisać)."""
+    after = int(cache.get(cursor_key) or 0)
+    since = 0
+    rowid_mode = True
+    for _ in range(200):
+        res = fetch(after_id=after, since=since) if rowid_mode else fetch(since=since)
+        if not res.get("ok"):
+            raise RuntimeError(f"D1 list error: {res.get('error')} {res.get('reason') or ''}".strip())
+        rows = res.get("rows") or []
+        if res.get("cursor") != "rowid":
+            # Stary Worker (bez after_id) — tryb since, bez trwałego cache
+            if rowid_mode:
+                rowid_mode = False
+                after = 0
+        for r in rows:
+            on_row(r)
+        if not rows:
+            break
+        if rowid_mode:
+            after = max(int(r.get("rid") or 0) for r in rows)
+            cache[cursor_key] = after
+        else:
+            ts_field = "updated_at" if "updated_at" in rows[0] else "created_at"
+            new_since = max(int(r.get(ts_field) or 0) for r in rows)
+            if new_since <= since:
+                break
+            since = new_since
+    return rowid_mode
+
+
+def load_perceptual_index(client: "DedupClient") -> set[str]:
+    """Zwraca klucze dhash:/vhash: wszystkich opublikowanych mediów z D1."""
+    cache = _load_cache()
+    dhash: dict[str, list[str]] = cache["dhash"]
+    vhash: dict[str, dict[str, str]] = cache["vhash"]
+
+    def on_dhash(r: dict) -> None:
+        mid, val = str(r.get("media_id") or ""), str(r.get("value") or "")
+        if mid and val:
+            lst = dhash.setdefault(mid, [])
+            if val not in lst:
+                lst.append(val)
+
+    def on_frame(r: dict) -> None:
+        mid, h = str(r.get("media_id") or ""), str(r.get("hash") or "")
+        if mid and h:
+            vhash.setdefault(mid, {})[str(r.get("frame_idx"))] = h
+
+    rowid_ok = _sync_rows(client.list_perceptual, "dhash_after", cache, on_dhash)
+    rowid_ok = _sync_rows(client.list_vhash_frames, "vhash_after", cache, on_frame) and rowid_ok
+    if rowid_ok:
+        _save_cache(cache)
+
+    keys: set[str] = set()
+    for vals in dhash.values():
+        for v in vals:
+            keys.add(v if v.startswith("dhash:") else f"dhash:{v}")
+    for frames in vhash.values():
+        ordered = [frames[k] for k in sorted(frames, key=lambda x: int(x) if str(x).isdigit() else 0)]
+        if ordered:
+            keys.add("vhash:" + ".".join(ordered))
+    return keys
 
 
 _CLIENT: DedupClient | None = None

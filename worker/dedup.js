@@ -124,13 +124,20 @@ export class DedupStore {
         );
         if (op && (op.status === "pending" || op.status === "publishing" || op.status === "uncertain")) {
           if (this._isStaleHold(op)) {
-            // Crash / killed Action left a hold — release and treat key as known fingerprint
-            await this._releaseClaimKeys(row.claim_operation_id);
+            // Crash / killed Action left a hold — release and treat key as known fingerprint.
+            // Stale `pending` nigdy nie zaczął wysyłki → usuń klucze, które sam utworzył.
+            await this._releaseClaimKeys(row.claim_operation_id, { deleteOwn: op.status === "pending" });
             await this.run(
               "UPDATE operations SET status = 'released', updated_at = ? WHERE operation_id = ?",
               nowMs(),
               row.claim_operation_id,
             );
+            const still = await this.first(
+              "SELECT media_id FROM exact_fingerprints WHERE type = ? AND value = ?",
+              k.type,
+              k.value,
+            );
+            if (!still) continue; // klucz porzuconego pending usunięty — nie wskazuje na żadne media
           } else {
             return {
               ok: false,
@@ -166,9 +173,11 @@ export class DedupStore {
       };
     }
 
-    // Strong key already published → skip (no claim)
+    // Key already known (published / remembered / migrated) → skip (no claim).
+    // Dotyczy też kluczy url: (i.redd.it / v.redd.it / imgur — kanoniczne, bez query).
+    // Wcześniej tylko strong blokował, więc ten sam URL z innymi bajtami (preview.redd.it
+    // przekodowany, inny wariant DASH) dostawał istniejący media_id i szedł ponownie.
     for (const k of keys) {
-      if (k.key_strength !== "strong") continue;
       const row = await this.first(
         "SELECT media_id, claim_operation_id FROM exact_fingerprints WHERE type = ? AND value = ?",
         k.type,
@@ -300,7 +309,23 @@ export class DedupStore {
     return true;
   }
 
-  async _releaseClaimKeys(operationId) {
+  /**
+   * Zdejmuje hold z kluczy operacji. deleteOwn=true (release / hard_fail / stale pending):
+   * dodatkowo usuwa wiersze, które ta operacja sama wstawiła (created_at == operations.created_at),
+   * żeby nieudana wysyłka nie blokowała materiału na zawsze jako "exact_exists".
+   * Klucze istniejące wcześniej (inne media / migracja) zostają.
+   */
+  async _releaseClaimKeys(operationId, { deleteOwn = false } = {}) {
+    if (deleteOwn) {
+      const op = await this.first("SELECT created_at FROM operations WHERE operation_id = ?", operationId);
+      if (op && op.created_at != null) {
+        await this.run(
+          "DELETE FROM exact_fingerprints WHERE claim_operation_id = ? AND created_at = ?",
+          operationId,
+          op.created_at,
+        );
+      }
+    }
     return this.run(
       "UPDATE exact_fingerprints SET claim_operation_id = NULL, updated_at = ? WHERE claim_operation_id = ?",
       nowMs(),
@@ -333,7 +358,8 @@ export class DedupStore {
     }
 
     const t = nowMs();
-    await this._releaseClaimKeys(operationId);
+    // pending: nic nie poszło; publishing: release woła bot tylko przy pewnym hard_fail
+    await this._releaseClaimKeys(operationId, { deleteOwn: true });
     await this.run(
       "UPDATE operations SET status = 'released', updated_at = ? WHERE operation_id = ?",
       t,
@@ -403,7 +429,10 @@ export class DedupStore {
       return { ok: true, idempotent: true, status: "uncertain", media_id: op.media_id };
     }
 
-    if (op.status !== "publishing" && !(outcome === "published" && op.status === "uncertain")) {
+    // Discord potwierdził wiadomość → published także z pending (begin-publish mógł zginąć w sieci)
+    // i z uncertain. Odrzucenie zostawiłoby operację bez fingerprintów perceptual.
+    const canPublishFrom = op.status === "publishing" || op.status === "uncertain" || op.status === "pending";
+    if (!(outcome === "published" ? canPublishFrom : op.status === "publishing")) {
       if (outcome === "hard_fail" && op.status === "pending") {
         return this.release({ operation_id: operationId, request_hash: requestHash || op.request_hash });
       }
@@ -429,7 +458,7 @@ export class DedupStore {
     const mediaId = op.media_id;
 
     if (outcome === "hard_fail") {
-      await this._releaseClaimKeys(operationId);
+      await this._releaseClaimKeys(operationId, { deleteOwn: true });
       await this.run(
         "UPDATE operations SET status = 'released', updated_at = ? WHERE operation_id = ?",
         t,
@@ -639,8 +668,21 @@ export class DedupStore {
   async listPerceptual(body) {
     const type = String(body.type || "dhash");
     const algo = String(body.algo || "dhash16-v1");
-    const since = Number(body.since_updated_at) || 0;
     const limit = Math.min(Number(body.limit) || 5000, 20000);
+    if (body.after_id != null) {
+      // Kursor po rowid (fingerprint_id) — przyrostowo, bez gubienia wierszy o tym samym updated_at
+      const rows = await this.all(
+        `SELECT fingerprint_id AS rid, media_id, type, value, algo FROM perceptual_fingerprints
+         WHERE fingerprint_id > ? AND type = ? AND algo = ?
+         ORDER BY fingerprint_id ASC LIMIT ?`,
+        Number(body.after_id) || 0,
+        type,
+        algo,
+        limit,
+      );
+      return { ok: true, rows, cursor: "rowid" };
+    }
+    const since = Number(body.since_updated_at) || 0;
     const rows = await this.all(
       `SELECT media_id, type, value, algo, updated_at FROM perceptual_fingerprints
        WHERE type = ? AND algo = ? AND updated_at > ?
@@ -655,8 +697,19 @@ export class DedupStore {
 
   async listVhashFrames(body) {
     const algo = String(body.algo || "vhash-frames-v1");
-    const since = Number(body.since_created_at) || 0;
     const limit = Math.min(Number(body.limit) || 20000, 50000);
+    if (body.after_id != null) {
+      const rows = await this.all(
+        `SELECT rowid AS rid, media_id, frame_idx, hash FROM vhash_frame
+         WHERE rowid > ? AND algo = ?
+         ORDER BY rowid ASC LIMIT ?`,
+        Number(body.after_id) || 0,
+        algo,
+        limit,
+      );
+      return { ok: true, rows, cursor: "rowid" };
+    }
+    const since = Number(body.since_created_at) || 0;
     const rows = await this.all(
       `SELECT media_id, frame_idx, hash, algo, timestamp_ms, created_at FROM vhash_frame
        WHERE algo = ? AND created_at > ?
@@ -705,7 +758,8 @@ export class DedupStore {
     let n = 0;
     for (const row of rows) {
       if (!this._isStaleHold(row)) continue;
-      await this._releaseClaimKeys(row.operation_id);
+      // publishing/uncertain mogły trafić na Discorda → klucze zostają (blokują), tylko bez holda
+      await this._releaseClaimKeys(row.operation_id, { deleteOwn: row.status === "pending" });
       await this.run(
         "UPDATE operations SET status = 'released', updated_at = ? WHERE operation_id = ?",
         t,
