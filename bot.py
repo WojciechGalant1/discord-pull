@@ -264,6 +264,16 @@ def push_remote_state(
             except Exception:
                 err_body = {"text": (res.text or "")[:300]}
             print(f"PUT /state HTTP {res.status_code}: {err_body}")
+            err_msg = str(
+                (err_body.get("message") if isinstance(err_body, dict) else "")
+                or err_body
+            )
+            if res.status_code in (429, 503) or "d1_quota" in str(err_body) or "write limit" in err_msg.lower():
+                print(
+                    "D1 write quota wyczerpany — pomijam zapis /state "
+                    "(rotation/schedule/posted dośłane po resecie limitu UTC)."
+                )
+                return
         res.raise_for_status()
         try:
             data = res.json()
@@ -478,10 +488,14 @@ def save_rotation_index(index):
 def save_progress(history_list, index: int | None = None, schedule: dict | None = None):
     """Zapis posted jako delta (posted_add) + opcjonalnie rotation/schedule."""
     if use_remote_state():
+        from dedup_client import use_d1_decisions
+
         flushed = _POSTED_FLUSHED_KEYS if _POSTED_FLUSHED_KEYS is not None else set()
         delta = list(dict.fromkeys(k for k in history_list if k not in flushed))
+        # Przy DEDUP_BACKEND=d1 kanoniczny indeks to exact_fingerprints —
+        # nie pompowanie meta.posted (oszczędza darmowy limit zapisów D1).
         push_remote_state(
-            posted_add=delta if delta else None,
+            posted_add=None if use_d1_decisions() else (delta if delta else None),
             rotation=rotation_payload(index) if index is not None else None,
             schedule=schedule,
         )
@@ -983,7 +997,11 @@ def _publish_files_dedup(
     op_id = new_operation_id()
     claim = client.claim(op_id, exact, str(channel_id), claimed_by=f"bot:{os.environ.get('GITHUB_RUN_ID', 'local')}")
     # Jednorazowy retry po expire — stare shadow/publishing holdy wyglądały jak claim_conflict
-    if not claim.get("ok") and claim.get("error") == "claim_conflict":
+    if (
+        not claim.get("ok")
+        and claim.get("error") == "claim_conflict"
+        and "write limit" not in str(claim.get("reason") or "").lower()
+    ):
         try:
             exp = client.expire_pending()
             if exp.get("expired"):
@@ -1000,6 +1018,11 @@ def _publish_files_dedup(
     transient_conflict = False
     if not claim.get("ok"):
         err = claim.get("error")
+        reason = str(claim.get("reason") or "")
+        if err == "d1_quota" or "write limit" in reason.lower():
+            # Free-tier D1 — nie blokuj feeda; zejdź na JSON jak przy zwykłym błędzie claim
+            print(f"D1 quota / write limit — fallback json: {reason[:120]}")
+            err = "d1_quota"
         if err in ("exact_exists", "identity_conflict"):
             d1_blocks = True
             client.decision(
@@ -1016,8 +1039,10 @@ def _publish_files_dedup(
             transient_conflict = True
             print(
                 f"D1 claim_conflict (transient): {exact[0]['type']}:{exact[0]['value'][:32]}… "
-                f"held={claim.get('held_by')} status={claim.get('held_status')}"
+                f"held={claim.get('held_by')} status={claim.get('held_status')} reason={reason[:80]}"
             )
+        elif err == "d1_quota":
+            pass  # fallback json poniżej (claim.ok == False)
         else:
             print(f"D1 claim error: {claim} — fallback json")
 

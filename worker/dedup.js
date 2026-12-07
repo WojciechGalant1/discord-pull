@@ -55,6 +55,11 @@ export async function hashClaimPayload(payload) {
   return sha256Hex(canonical);
 }
 
+function isD1QuotaError(err) {
+  const msg = String(err?.message || err || "");
+  return /daily row write limit|free tier|exceeded D1/i.test(msg);
+}
+
 export class DedupStore {
   constructor(db) {
     this.db = db;
@@ -238,12 +243,16 @@ export class DedupStore {
     try {
       await this.db.batch(stmts);
     } catch (err) {
-      // Race: another claim took a key
+      const reason = String(err?.message || err).slice(0, 240);
+      if (isD1QuotaError(err)) {
+        return { ok: false, error: "d1_quota", status: 503, reason };
+      }
+      // Race: another claim took a key / transient D1 write error
       return {
         ok: false,
         error: "claim_conflict",
         status: 409,
-        reason: String(err?.message || err).slice(0, 200),
+        reason,
       };
     }
 

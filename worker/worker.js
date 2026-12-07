@@ -131,7 +131,11 @@ async function handleState(request, env) {
   } catch (err) {
     const msg = String(err?.message || err).slice(0, 300);
     console.error("handleState error:", msg);
-    return json({ error: "state_failed", message: msg }, 500);
+    const quota = /daily row write limit|free tier|exceeded D1/i.test(msg);
+    return json(
+      { error: quota ? "d1_quota" : "state_failed", message: msg },
+      quota ? 503 : 500,
+    );
   }
 }
 
