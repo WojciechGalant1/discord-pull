@@ -238,13 +238,21 @@ Obok JSON `meta.posted` jest indeks tabel (`media`, `exact_fingerprints`, `opera
 | `shadow` | Decyzje D1 logowane; wysyłka wg JSON |
 | `d1` | Claim/exact z D1 blokuje publikację |
 
+W `.dev.vars` (lokalnie, gitignored):
+
+```
+DEDUP_BACKEND=shadow
+STATE_API_URL=https://…
+STATE_SECRET=…
+DISCORD_TOKEN=…   # opcjonalnie; cleanup czyta też ../dcInfo/main.py
+```
+
 ```powershell
 # 1) Zastosuj schemat (tabele dedup)
 npx wrangler d1 execute discord-pull --remote --file=schema.sql
 npx wrangler deploy
 
-# 2) Migracja exact keys z JSON
-$env:DEDUP_BACKEND = "shadow"
+# 2) Migracja exact keys z JSON (+ DEDUP_BACKEND z .dev.vars)
 python migrate_posted_to_fp.py
 
 # 3) Seed z Discorda (fingerprinty + opcjonalnie D1)
@@ -252,7 +260,8 @@ python cleanup_channels.py --seed-posted --dups-only
 python cleanup_channels.py --audit --audit-out audit_pairs.csv
 ```
 
-Zmienna Actions: repo **Variables** → `DEDUP_BACKEND` = `shadow` albo `d1`.
+Nie musisz ustawiać `$env:DEDUP_BACKEND` w PowerShell, jeśli jest w `.dev.vars`.  
+Actions: repo **Variables** → `DEDUP_BACKEND` = `shadow` albo `d1`.
 
 ## Narzędzia
 

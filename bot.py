@@ -1445,9 +1445,9 @@ def main():
     else:
         print("Stan: lokalne pliki JSON (brak STATE_API_URL / STATE_SECRET)")
 
-    from dedup_client import DEDUP_BACKEND, get_dedup_client
+    from dedup_client import get_dedup_backend, get_dedup_client
 
-    print(f"DEDUP_BACKEND={DEDUP_BACKEND}")
+    print(f"DEDUP_BACKEND={get_dedup_backend()}")
     dedup = get_dedup_client()
     if dedup:
         try:

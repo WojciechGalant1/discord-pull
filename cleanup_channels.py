@@ -65,7 +65,7 @@ def resolve_token() -> str:
     if token:
         return token
 
-    # .dev.vars w katalogu discord-pull (jak bot.load_dev_vars)
+    # .dev.vars w katalogu discord-pull (jak bot.load_dev_vars) — ładuje wszystkie klucze
     root = Path(__file__).resolve().parent
     dev_vars = root / ".dev.vars"
     if dev_vars.is_file():
@@ -74,10 +74,13 @@ def resolve_token() -> str:
             if not line or line.startswith("#") or "=" not in line:
                 continue
             key, _, value = line.partition("=")
-            if key.strip() == "DISCORD_TOKEN":
-                token = value.strip().strip('"').strip("'")
-                if token:
-                    return token
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = value
+        token = (os.environ.get("DISCORD_TOKEN") or "").strip()
+        if token:
+            return token
 
     # Lokalny token: discordBot/dcInfo/main.py (katalog nad discord-pull)
     for candidate in (root / "dcInfo" / "main.py", root.parent / "dcInfo" / "main.py"):

@@ -13,18 +13,22 @@ import requests
 
 from media_dedup import exact_media_keys
 
-DEDUP_BACKEND = os.environ.get("DEDUP_BACKEND", "json").strip().lower() or "json"
 ALGO_DHASH = "dhash16-v1"
 ALGO_VHASH = "vhash-frames-v1"
 
 
+def get_dedup_backend() -> str:
+    """Aktualna wartość z os.environ (po load_dev_vars / $env)."""
+    return (os.environ.get("DEDUP_BACKEND") or "json").strip().lower() or "json"
+
+
 def dedup_enabled() -> bool:
-    return DEDUP_BACKEND in ("d1", "shadow")
+    return get_dedup_backend() in ("d1", "shadow")
 
 
 def use_d1_decisions() -> bool:
     """True gdy decyzje D1 faktycznie blokują wysyłkę."""
-    return DEDUP_BACKEND == "d1"
+    return get_dedup_backend() == "d1"
 
 
 def new_operation_id() -> str:
