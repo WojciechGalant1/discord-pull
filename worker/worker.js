@@ -97,30 +97,42 @@ async function handleState(request, env) {
 
   const db = store(env);
 
-  if (request.method === "GET") {
-    const state = await db.exportState();
-    return json(state);
-  }
-
-  if (request.method === "PUT") {
-    const body = await request.json().catch(() => null);
-    if (!body || typeof body !== "object") {
-      return json({ error: "invalid json" }, 400);
-    }
-    // Pełny import (migracja) — bez OCC; zapis bota — merge posted + expected_version
-    if (Array.isArray(body.sources) || body.repository != null) {
-      const result = await db.importState(body);
+  try {
+    if (request.method === "GET") {
       const state = await db.exportState();
-      return json({ ok: true, version: result.version, state });
+      return json(state);
     }
-    const result = await db.putBotState(body);
-    if (result.conflict) {
-      return json({ error: "version_conflict", state: result.state }, 409);
-    }
-    return json({ ok: true, version: result.version, state: result.state });
-  }
 
-  return json({ error: "method not allowed" }, 405);
+    if (request.method === "PUT") {
+      const body = await request.json().catch(() => null);
+      if (!body || typeof body !== "object") {
+        return json({ error: "invalid json" }, 400);
+      }
+      // Pełny import (migracja) — bez OCC; zapis bota — merge posted + expected_version
+      if (Array.isArray(body.sources) || body.repository != null) {
+        const result = await db.importState(body);
+        // Slim: nie zwracaj pełnego posted (może być > limitu odpowiedzi)
+        const state = await db.exportStateSlim();
+        return json({ ok: true, version: result.version, state });
+      }
+      const result = await db.putBotState(body);
+      if (result.conflict) {
+        return json({ error: "version_conflict", state: result.state }, 409);
+      }
+      return json({
+        ok: true,
+        version: result.version,
+        posted_count: result.posted_count,
+        state: result.state,
+      });
+    }
+
+    return json({ error: "method not allowed" }, 405);
+  } catch (err) {
+    const msg = String(err?.message || err).slice(0, 300);
+    console.error("handleState error:", msg);
+    return json({ error: "state_failed", message: msg }, 500);
+  }
 }
 
 function json(data, status = 200) {

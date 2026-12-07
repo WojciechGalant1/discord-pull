@@ -4,6 +4,9 @@ import trimConfig from "../shared/posted_history.json";
 
 const MAX_HISTORY = trimConfig.max_history;
 const MEDIA_PREFIXES = trimConfig.media_key_prefixes;
+/** D1 bind limit ~2MB — trzymaj `posted` pod limitem, w chunkach. */
+const POSTED_MAX_BYTES = 1_500_000;
+const POSTED_CHUNK_BYTES = 400_000;
 
 function uniqueKeys(items) {
   const out = [];
@@ -69,10 +72,95 @@ export class Store {
     );
   }
 
+  async deleteMeta(key) {
+    return this.run("DELETE FROM meta WHERE key = ?", key);
+  }
+
+  /**
+   * Przytnij listę tak, by JSON zmieścił się w limicie bajtów D1 (najpierw max_history).
+   */
+  fitPostedBudget(historyList, maxBytes = POSTED_MAX_BYTES) {
+    let items = trimPostedHistory(historyList);
+    let encoded = JSON.stringify(items);
+    while (encoded.length > maxBytes && items.length > 500) {
+      const nextLimit = Math.max(500, Math.floor(items.length * 0.85));
+      items = trimPostedHistory(items, nextLimit);
+      encoded = JSON.stringify(items);
+    }
+    return items;
+  }
+
+  async getPosted() {
+    const meta = await this.getMeta("posted_meta", null);
+    if (meta && typeof meta === "object" && Number(meta.chunks) > 0) {
+      const parts = [];
+      for (let i = 0; i < Number(meta.chunks); i += 1) {
+        const chunk = await this.getMeta(`posted_${i}`, []);
+        if (Array.isArray(chunk)) parts.push(...chunk);
+      }
+      return uniqueKeys(parts);
+    }
+    const legacy = await this.getMeta("posted", []);
+    return Array.isArray(legacy) ? uniqueKeys(legacy) : [];
+  }
+
+  async setPosted(historyList) {
+    const items = this.fitPostedBudget(historyList);
+    const chunks = [];
+    let cur = [];
+    let curSize = 2;
+    for (const key of items) {
+      const add = JSON.stringify(key).length + (cur.length ? 1 : 0);
+      if (cur.length && curSize + add > POSTED_CHUNK_BYTES) {
+        chunks.push(cur);
+        cur = [];
+        curSize = 2;
+      }
+      cur.push(key);
+      curSize += add;
+    }
+    if (cur.length) chunks.push(cur);
+
+    const prev = await this.getMeta("posted_meta", { chunks: 0 });
+    const prevChunks = prev && typeof prev === "object" ? Number(prev.chunks) || 0 : 0;
+
+    for (let i = 0; i < chunks.length; i += 1) {
+      await this.setMeta(`posted_${i}`, chunks[i]);
+    }
+    for (let i = chunks.length; i < prevChunks; i += 1) {
+      await this.deleteMeta(`posted_${i}`);
+    }
+    await this.setMeta("posted_meta", { chunks: chunks.length, count: items.length });
+    // Usuń monolityczny klucz (po seedzie mógł przekroczyć limit D1)
+    await this.deleteMeta("posted");
+    return items;
+  }
+
   async getVersion() {
     const v = await this.getMeta("version", 0);
     const n = Number(v);
     return Number.isFinite(n) ? n : 0;
+  }
+
+  /** Stan bez pełnej listy posted (PUT response / conflict) — unika ogromnego JSON. */
+  async exportStateSlim(postedCount = null) {
+    const [sources, rotation, schedule, repository, version, count] = await Promise.all([
+      this.listSources(),
+      this.getMeta("rotation", { next_index: 0 }),
+      this.getMeta("schedule", null),
+      this.getMeta("repository", null),
+      this.getVersion(),
+      postedCount != null ? Promise.resolve(postedCount) : this.getPosted().then((p) => p.length),
+    ]);
+    return {
+      sources,
+      posted: [],
+      posted_count: count,
+      rotation: rotation && typeof rotation === "object" ? rotation : { next_index: 0 },
+      schedule,
+      repository,
+      version,
+    };
   }
 
   async listSources() {
@@ -124,7 +212,7 @@ export class Store {
   async exportState() {
     const [sources, posted, rotation, schedule, repository, version] = await Promise.all([
       this.listSources(),
-      this.getMeta("posted", []),
+      this.getPosted(),
       this.getMeta("rotation", { next_index: 0 }),
       this.getMeta("schedule", null),
       this.getMeta("repository", null),
@@ -133,6 +221,7 @@ export class Store {
     return {
       sources,
       posted: Array.isArray(posted) ? posted : [],
+      posted_count: Array.isArray(posted) ? posted.length : 0,
       rotation: rotation && typeof rotation === "object" ? rotation : { next_index: 0 },
       schedule,
       repository,
@@ -152,7 +241,7 @@ export class Store {
       }
     }
     if (Array.isArray(payload.posted)) {
-      await this.setMeta("posted", trimPostedHistory(payload.posted));
+      await this.setPosted(payload.posted);
     }
     if (payload.rotation && typeof payload.rotation === "object") {
       await this.setMeta("rotation", payload.rotation);
@@ -167,7 +256,8 @@ export class Store {
 
   /**
    * Zapis z bota: merge posted (union) + OCC na expected_version.
-   * @returns {{ conflict: true, state }} | {{ conflict: false, version, state }}
+   * Odpowiedź bez pełnej listy posted (slim) — seed rozsadził monolityczny JSON w meta.
+   * @returns {{ conflict: true, state }} | {{ conflict: false, version, state, posted_count }}
    */
   async putBotState(payload) {
     const currentVersion = await this.getVersion();
@@ -175,7 +265,7 @@ export class Store {
       payload.expected_version != null &&
       Number(payload.expected_version) !== Number(currentVersion)
     ) {
-      return { conflict: true, state: await this.exportState() };
+      return { conflict: true, state: await this.exportStateSlim() };
     }
 
     // posted_add (preferowane) lub posted — zawsze union z istniejącą historią (delta z bota)
@@ -184,13 +274,14 @@ export class Store {
       : Array.isArray(payload.posted)
         ? payload.posted
         : null;
+    let postedCount = null;
     if (additions) {
-      const existing = await this.getMeta("posted", []);
-      const merged = trimPostedHistory([
+      const existing = await this.getPosted();
+      const merged = await this.setPosted([
         ...(Array.isArray(existing) ? existing : []),
         ...additions,
       ]);
-      await this.setMeta("posted", merged);
+      postedCount = merged.length;
     }
     if (payload.rotation && typeof payload.rotation === "object") {
       await this.setMeta("rotation", payload.rotation);
@@ -201,6 +292,7 @@ export class Store {
 
     const version = currentVersion + 1;
     await this.setMeta("version", version);
-    return { conflict: false, version, state: await this.exportState() };
+    const state = await this.exportStateSlim(postedCount);
+    return { conflict: false, version, posted_count: state.posted_count, state };
   }
 }

@@ -4,6 +4,8 @@
  */
 
 const PENDING_EXPIRE_MS = 10 * 60 * 1000;
+const PUBLISHING_EXPIRE_MS = 15 * 60 * 1000;
+const UNCERTAIN_EXPIRE_MS = 30 * 60 * 1000;
 const LEASE_DEFAULT_MS = 3 * 60 * 1000;
 const DECISIONS_TTL_MS = 180 * 24 * 60 * 60 * 1000;
 
@@ -111,18 +113,31 @@ export class DedupStore {
       );
       if (!row) continue;
       if (row.claim_operation_id && row.claim_operation_id !== operationId) {
-        const op = await this.first("SELECT status FROM operations WHERE operation_id = ?", row.claim_operation_id);
+        const op = await this.first(
+          "SELECT status, updated_at FROM operations WHERE operation_id = ?",
+          row.claim_operation_id,
+        );
         if (op && (op.status === "pending" || op.status === "publishing" || op.status === "uncertain")) {
-          return {
-            ok: false,
-            error: "claim_conflict",
-            status: 409,
-            reason: "key_held",
-            type: k.type,
-            value: k.value,
-            held_by: row.claim_operation_id,
-            held_status: op.status,
-          };
+          if (this._isStaleHold(op)) {
+            // Crash / killed Action left a hold — release and treat key as known fingerprint
+            await this._releaseClaimKeys(row.claim_operation_id);
+            await this.run(
+              "UPDATE operations SET status = 'released', updated_at = ? WHERE operation_id = ?",
+              nowMs(),
+              row.claim_operation_id,
+            );
+          } else {
+            return {
+              ok: false,
+              error: "claim_conflict",
+              status: 409,
+              reason: "key_held",
+              type: k.type,
+              value: k.value,
+              held_by: row.claim_operation_id,
+              held_status: op.status,
+            };
+          }
         }
       }
       mediaIds.add(row.media_id);
@@ -265,6 +280,15 @@ export class DedupStore {
     const op = await this.first("SELECT status FROM operations WHERE operation_id = ?", operationId);
     if (!op) return true;
     return op.status === "published" || op.status === "released";
+  }
+
+  _isStaleHold(op) {
+    if (!op) return true;
+    const age = nowMs() - Number(op.updated_at || 0);
+    if (op.status === "pending") return age > PENDING_EXPIRE_MS;
+    if (op.status === "publishing") return age > PUBLISHING_EXPIRE_MS;
+    if (op.status === "uncertain") return age > UNCERTAIN_EXPIRE_MS;
+    return true;
   }
 
   async _releaseClaimKeys(operationId) {
@@ -665,13 +689,13 @@ export class DedupStore {
 
   async expirePendingClaims() {
     const t = nowMs();
-    const cutoff = t - PENDING_EXPIRE_MS;
     const rows = await this.all(
-      `SELECT operation_id FROM operations WHERE status = 'pending' AND updated_at < ?`,
-      cutoff,
+      `SELECT operation_id, status, updated_at FROM operations
+       WHERE status IN ('pending', 'publishing', 'uncertain')`,
     );
     let n = 0;
     for (const row of rows) {
+      if (!this._isStaleHold(row)) continue;
       await this._releaseClaimKeys(row.operation_id);
       await this.run(
         "UPDATE operations SET status = 'released', updated_at = ? WHERE operation_id = ?",

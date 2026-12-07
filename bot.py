@@ -247,21 +247,45 @@ def push_remote_state(
             if not isinstance(remote, dict):
                 remote = fetch_remote_state(force=True)
             else:
+                # Slim conflict: zachowaj lokalny posted jeśli Worker go nie zwrócił
+                if not remote.get("posted") and isinstance(_REMOTE_STATE_CACHE, dict):
+                    remote = {
+                        **remote,
+                        "posted": _REMOTE_STATE_CACHE.get("posted") or [],
+                    }
                 _REMOTE_STATE_CACHE = remote
             # Ta sama delta — Worker zmerguje z aktualnym stanem
             print(f"Konflikt wersji stanu D1 (próba {attempt + 1}/6) — ponawiam deltę")
             time.sleep(0.4 * (attempt + 1))
             continue
+        if res.status_code >= 400:
+            try:
+                err_body = res.json()
+            except Exception:
+                err_body = {"text": (res.text or "")[:300]}
+            print(f"PUT /state HTTP {res.status_code}: {err_body}")
         res.raise_for_status()
         try:
             data = res.json()
         except Exception:
             data = {}
         if isinstance(data, dict) and isinstance(data.get("state"), dict):
-            _REMOTE_STATE_CACHE = data["state"]
-            remote_posted = data["state"].get("posted")
-            if isinstance(remote_posted, list):
-                _POSTED_FLUSHED_KEYS = set(remote_posted)
+            remote = data["state"]
+            # Slim OK: posted=[] + posted_count — nie nadpisuj cache pustą listą
+            if (not remote.get("posted")) and isinstance(_REMOTE_STATE_CACHE, dict):
+                remote = {
+                    **remote,
+                    "posted": list(_REMOTE_STATE_CACHE.get("posted") or []),
+                }
+            if additions is not None:
+                if _POSTED_FLUSHED_KEYS is None:
+                    _POSTED_FLUSHED_KEYS = set(remote.get("posted") or [])
+                _POSTED_FLUSHED_KEYS.update(additions)
+                if isinstance(remote.get("posted"), list):
+                    # Utrzymaj cache posted z delty (Worker mógł zwrócić slim)
+                    merged = list(dict.fromkeys([*(remote.get("posted") or []), *additions]))
+                    remote = {**remote, "posted": merged}
+            _REMOTE_STATE_CACHE = remote
         else:
             if additions is not None:
                 if _POSTED_FLUSHED_KEYS is None:
@@ -958,12 +982,25 @@ def _publish_files_dedup(
 
     op_id = new_operation_id()
     claim = client.claim(op_id, exact, str(channel_id), claimed_by=f"bot:{os.environ.get('GITHUB_RUN_ID', 'local')}")
+    # Jednorazowy retry po expire — stare shadow/publishing holdy wyglądały jak claim_conflict
+    if not claim.get("ok") and claim.get("error") == "claim_conflict":
+        try:
+            exp = client.expire_pending()
+            if exp.get("expired"):
+                print(f"D1 expire before retry: {exp}")
+            op_id = new_operation_id()
+            claim = client.claim(
+                op_id, exact, str(channel_id), claimed_by=f"bot:{os.environ.get('GITHUB_RUN_ID', 'local')}"
+            )
+        except Exception as exc:
+            print(f"D1 expire/retry failed: {exc}")
     req_hash = claim.get("request_hash") or request_hash_for_claim(exact, str(channel_id), None)
 
     d1_blocks = False
+    transient_conflict = False
     if not claim.get("ok"):
         err = claim.get("error")
-        if err in ("exact_exists", "claim_conflict", "identity_conflict"):
+        if err in ("exact_exists", "identity_conflict"):
             d1_blocks = True
             client.decision(
                 operation_id=op_id,
@@ -974,9 +1011,18 @@ def _publish_files_dedup(
             )
             client.remember_exact(exact, media_id=claim.get("media_id"))
             print(f"D1 skip ({err}): {exact[0]['type']}:{exact[0]['value'][:32]}…")
+        elif err == "claim_conflict":
+            # Aktywny hold innego runu — nie mark_posted (inaczej media nigdy nie wróci)
+            transient_conflict = True
+            print(
+                f"D1 claim_conflict (transient): {exact[0]['type']}:{exact[0]['value'][:32]}… "
+                f"held={claim.get('held_by')} status={claim.get('held_status')}"
+            )
         else:
             print(f"D1 claim error: {claim} — fallback json")
 
+    if use_d1_decisions() and transient_conflict:
+        return SendResult(success=False, complete=True)
     if use_d1_decisions() and d1_blocks:
         mark_posted(exact_media_keys(all_keys), posted_ids, posted_history)
         return SendResult(success=False, complete=True)
@@ -987,7 +1033,10 @@ def _publish_files_dedup(
         if d1_blocks != json_skip:
             print(f"shadow divergence: json_skip={json_skip} d1_blocks={d1_blocks}")
         return SendResult(success=False, complete=True)
-    if not use_d1_decisions() and d1_blocks and not json_skip:
+    if not use_d1_decisions() and transient_conflict:
+        # W shadow nie blokuj wysyłki na chwilowy hold
+        pass
+    elif not use_d1_decisions() and d1_blocks and not json_skip:
         print("shadow: D1 would skip but json allows — publishing (shadow)")
         if claim.get("ok"):
             client.release(op_id, req_hash)
