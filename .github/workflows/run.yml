@@ -50,7 +50,7 @@ jobs:
           STATE_SECRET: ${{ secrets.STATE_SECRET }}
           RUN_INTERVAL_MINUTES: ${{ inputs.interval_minutes }}
           ONLY_SOURCE: ${{ inputs.source }}
-          # json (domyślne) | shadow (loguj D1, wysyłaj wg JSON) | d1 (D1 blokuje)
+          # json (domyślne) | d1 (trwały indeks D1 z claim i lease)
           DEDUP_BACKEND: ${{ vars.DEDUP_BACKEND || 'json' }}
           DEDUP_CACHE_DIR: .dedup_cache
         run: python bot.py

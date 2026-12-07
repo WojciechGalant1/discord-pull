@@ -3,7 +3,11 @@ __pycache__/
 .env
 .dev.vars
 .venv/
+.wrangler/
 dcInfo/
 audit_*.csv
 fixtures/dedup_raw/
 .dedup_cache/
+posted.json
+rotation.json
+schedule.json

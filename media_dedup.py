@@ -1,11 +1,13 @@
-"""Deduplikacja mediów: URL normalize, sha256, dHash/vHash, klasyfikacja obraz/wideo."""
+"""Deduplikacja mediów: URL normalize, sha256, dHash/vHash, klasyfikacja obraz/wideo, PerceptualIndex."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import hashlib
 import io
 import os
 import re
+from typing import Iterable
 from urllib.parse import urlparse
 
 # Difference-hash obrazów (16×16 → 256 bit).
@@ -25,6 +27,15 @@ UNSUPPORTED_VIDEO_EXTS = (".webm", ".mov", ".mkv", ".avi")
 
 _PILLOW_AVAILABLE: bool | None = None
 _PILLOW_WARNED = False
+
+
+@dataclass(frozen=True)
+class MediaAnalysis:
+    """Wynik jednokrotnej klasyfikacji i fingerprintingu pobranego pliku."""
+
+    kind: str  # 'image' | 'video'
+    keys: list[str]
+    vhash_frames: list[dict] = field(default_factory=list)
 
 
 def normalized_media_url(url: str) -> str:
@@ -52,9 +63,9 @@ def pillow_available() -> bool:
     if _PILLOW_AVAILABLE is not None:
         return _PILLOW_AVAILABLE
     try:
-        from PIL import Image  # noqa: F401
+        from PIL import Image
 
-        _PILLOW_AVAILABLE = True
+        _PILLOW_AVAILABLE = Image is not None
     except ImportError:
         _PILLOW_AVAILABLE = False
         if not _PILLOW_WARNED:
@@ -113,39 +124,26 @@ def image_dhash_key(data: bytes) -> str | None:
         return None
 
 
-def _dhash_bits(key: str) -> int | None:
-    if not isinstance(key, str) or not key.startswith("dhash:"):
+def _parse_hex_bits(hex_str: str) -> tuple[int, int] | None:
+    if not hex_str:
         return None
     try:
-        return int(key[6:], 16)
+        return len(hex_str), int(hex_str, 16)
     except ValueError:
         return None
 
 
+def _dhash_parsed(key: str) -> tuple[int, int] | None:
+    if not isinstance(key, str) or not key.startswith("dhash:"):
+        return None
+    return _parse_hex_bits(key[6:])
+
+
 def dhash_distance(a: str, b: str) -> int | None:
-    if not (isinstance(a, str) and isinstance(b, str)):
+    pa, pb = _dhash_parsed(a), _dhash_parsed(b)
+    if pa is None or pb is None or pa[0] != pb[0]:
         return None
-    if not (a.startswith("dhash:") and b.startswith("dhash:")):
-        return None
-    if len(a) != len(b):
-        return None
-    x, y = _dhash_bits(a), _dhash_bits(b)
-    if x is None or y is None:
-        return None
-    return (x ^ y).bit_count()
-
-
-def is_known_dhash(dhash_key: str, posted_ids: set, max_dist: int = DHASH_MAX_DISTANCE) -> bool:
-    """Porównuje obraz tylko ze standalone dhash: tej samej długości."""
-    if dhash_key in posted_ids:
-        return True
-    for existing in posted_ids:
-        if not isinstance(existing, str) or not existing.startswith("dhash:"):
-            continue
-        dist = dhash_distance(dhash_key, existing)
-        if dist is not None and dist <= max_dist:
-            return True
-    return False
+    return (pa[1] ^ pb[1]).bit_count()
 
 
 def _ffmpeg_bin() -> str | None:
@@ -186,17 +184,17 @@ def _video_duration_seconds(path: str) -> float | None:
         return None
 
 
-def extract_video_frame_pngs(
+def extract_video_frames_with_ts(
     video_bytes: bytes, positions: tuple[float, ...] = VIDEO_HASH_POSITIONS
-) -> list[bytes | None]:
-    """Klatki PNG w kolejności `positions`; None = nieudane wyciągnięcie."""
+) -> list[tuple[bytes | None, int]]:
+    """Zwraca listę `(png_bytes | None, timestamp_ms)` z rzeczywistym czasem seeku w ms."""
     ffmpeg = _ffmpeg_bin()
     if not ffmpeg or not video_bytes:
-        return [None] * len(positions)
+        return [(None, int(i * 1000)) for i in range(len(positions))]
     import subprocess
     import tempfile
 
-    frames: list[bytes | None] = []
+    frames: list[tuple[bytes | None, int]] = []
     with tempfile.TemporaryDirectory(prefix="discord-pull-vhash-") as tmp:
         src = os.path.join(tmp, "in.mp4")
         with open(src, "wb") as f:
@@ -207,6 +205,7 @@ def extract_video_frame_pngs(
                 seek = min(max(0.0, duration * pos), max(0.0, duration - 0.25))
             else:
                 seek = float(i)
+            ts_ms = int(round(seek * 1000))
             out = os.path.join(tmp, f"f{i}.png")
             try:
                 subprocess.run(
@@ -229,53 +228,55 @@ def extract_video_frame_pngs(
                     timeout=45,
                 )
                 with open(out, "rb") as fh:
-                    frames.append(fh.read())
+                    frames.append((fh.read(), ts_ms))
             except Exception:
-                frames.append(None)
+                frames.append((None, ts_ms))
     return frames
 
 
-def video_perceptual_keys(video_bytes: bytes) -> list[str]:
-    """Jeden klucz vhash:. Pusto gdy <2 informatywne klatki."""
+def video_perceptual_frames(video_bytes: bytes) -> tuple[list[str], list[dict]]:
+    """Zwraca `([vhash:...], [{frame_idx, hash, timestamp_ms}, ...])`. Pusto gdy <2 informatywne klatki."""
     parts: list[str] = []
-    for png in extract_video_frame_pngs(video_bytes):
+    frame_meta: list[dict] = []
+    for idx, (png, ts_ms) in enumerate(extract_video_frames_with_ts(video_bytes)):
         if not png:
             parts.append("")
             continue
         dk = image_dhash_key(png)
-        parts.append(dk[6:] if dk else "")
-    if sum(1 for p in parts if p) >= 2:
-        return ["vhash:" + ".".join(parts)]
-    return []
+        h = dk[6:] if dk else ""
+        parts.append(h)
+        if h:
+            frame_meta.append({"frame_idx": idx, "hash": h, "timestamp_ms": ts_ms})
+    if len(frame_meta) >= VIDEO_MIN_FRAME_MATCHES:
+        return ["vhash:" + ".".join(parts)], frame_meta
+    return [], []
 
 
-def _frame_distance(a: str, b: str) -> int | None:
-    if not a or not b or len(a) != len(b):
-        return None
-    try:
-        return (int(a, 16) ^ int(b, 16)).bit_count()
-    except ValueError:
-        return None
+def _parse_vhash_frames(vkey: str) -> list[tuple[int, int]]:
+    if not isinstance(vkey, str) or not vkey.startswith("vhash:"):
+        return []
+    out: list[tuple[int, int]] = []
+    for part in vkey[6:].split("."):
+        parsed = _parse_hex_bits(part)
+        if parsed is not None:
+            out.append(parsed)
+    return out
 
 
-def _vhash_frame_hits(mine: list[str], theirs: list[str], max_dist: int) -> int:
-    """Ile klatek z `mine` ma odpowiednik w `theirs` (bez wymagania tej samej pozycji).
-
-    Re-upload / inny wycinek tego samego filmu ma inne 10%/50%/90%, więc zip po indeksie
-    przepuszczał duplikaty między niszami RedGifs na ten sam kanał.
-    """
+def _parsed_vhash_hits(
+    mine: list[tuple[int, int]], theirs: list[tuple[int, int]], max_dist: int
+) -> int:
+    """Ile klatek z `mine` ma odpowiednik w `theirs` (bez wymagania tej samej pozycji)."""
     used: set[int] = set()
     hits = 0
-    for a in mine:
-        if not a:
-            continue
+    for a_len, a_bits in mine:
         best_i: int | None = None
         best_dist = max_dist + 1
-        for i, b in enumerate(theirs):
-            if i in used:
+        for i, (b_len, b_bits) in enumerate(theirs):
+            if i in used or a_len != b_len:
                 continue
-            dist = _frame_distance(a, b)
-            if dist is not None and dist < best_dist:
+            dist = (a_bits ^ b_bits).bit_count()
+            if dist < best_dist:
                 best_dist = dist
                 best_i = i
         if best_i is not None and best_dist <= max_dist:
@@ -284,26 +285,119 @@ def _vhash_frame_hits(mine: list[str], theirs: list[str], max_dist: int) -> int:
     return hits
 
 
-def video_is_known(vkey: str, posted_ids: set) -> bool:
+class PerceptualIndex:
+    """Wstępnie sparsowany indeks dHash/vHash w pamięci (int XOR bez powtórnego int(..., 16))."""
+
+    def __init__(self, keys: Iterable[str] = ()) -> None:
+        self._dhash_raw: set[str] = set()
+        self._dhash_by_len: dict[int, set[int]] = {}
+        self._vhash_raw: set[str] = set()
+        self._vhash_frames: list[list[tuple[int, int]]] = []
+        if keys:
+            self.update(keys)
+
+    def __len__(self) -> int:
+        return len(self._dhash_raw) + len(self._vhash_raw)
+
+    def add(self, key: str) -> None:
+        if not isinstance(key, str):
+            return
+        if key.startswith("dhash:"):
+            if key in self._dhash_raw:
+                return
+            parsed = _dhash_parsed(key)
+            if parsed is not None:
+                self._dhash_raw.add(key)
+                self._dhash_by_len.setdefault(parsed[0], set()).add(parsed[1])
+        elif key.startswith("vhash:"):
+            if key in self._vhash_raw:
+                return
+            frames = _parse_vhash_frames(key)
+            if frames:
+                self._vhash_raw.add(key)
+                self._vhash_frames.append(frames)
+
+    def update(self, keys: Iterable[str]) -> None:
+        for k in keys:
+            self.add(k)
+
+    def has_dhash(self, dhash_key: str, max_dist: int = DHASH_MAX_DISTANCE) -> bool:
+        if dhash_key in self._dhash_raw:
+            return True
+        parsed = _dhash_parsed(dhash_key)
+        if parsed is None:
+            return False
+        candidates = self._dhash_by_len.get(parsed[0])
+        if not candidates:
+            return False
+        target = parsed[1]
+        return any((target ^ existing).bit_count() <= max_dist for existing in candidates)
+
+    def has_video(self, vkey: str, max_dist: int = VIDEO_DHASH_MAX_DISTANCE) -> bool:
+        if not isinstance(vkey, str) or not vkey.startswith("vhash:"):
+            return False
+        if vkey in self._vhash_raw:
+            return True
+        mine = _parse_vhash_frames(vkey)
+        if len(mine) < VIDEO_MIN_FRAME_MATCHES:
+            return False
+        return any(
+            _parsed_vhash_hits(mine, theirs, max_dist) >= VIDEO_MIN_FRAME_MATCHES
+            for theirs in self._vhash_frames
+        )
+
+    def matches(self, keys: Iterable[str]) -> bool:
+        key_list = list(keys)
+        vkeys = [k for k in key_list if isinstance(k, str) and k.startswith("vhash:")]
+        if vkeys:
+            return any(self.has_video(k) for k in vkeys)
+        dkeys = [k for k in key_list if isinstance(k, str) and k.startswith("dhash:")]
+        return any(self.has_dhash(k) for k in dkeys)
+
+
+def is_known_dhash(
+    dhash_key: str, posted_ids: PerceptualIndex | Iterable[str], max_dist: int = DHASH_MAX_DISTANCE
+) -> bool:
+    """Porównuje obraz ze standalone dhash: tej samej długości."""
+    if isinstance(posted_ids, PerceptualIndex):
+        return posted_ids.has_dhash(dhash_key, max_dist=max_dist)
+    if isinstance(posted_ids, set) and dhash_key in posted_ids:
+        return True
+    parsed = _dhash_parsed(dhash_key)
+    if parsed is None:
+        return False
+    hex_len, bits = parsed
+    for existing in posted_ids:
+        ep = _dhash_parsed(existing)
+        if ep is not None and ep[0] == hex_len and (bits ^ ep[1]).bit_count() <= max_dist:
+            return True
+    return False
+
+
+def video_is_known(vkey: str, posted_ids: PerceptualIndex | Iterable[str]) -> bool:
     """Duplikat wideo gdy ≥ VIDEO_MIN_FRAME_MATCHES klatek pasuje do jednego vhash: (kolejność dowolna)."""
+    if isinstance(posted_ids, PerceptualIndex):
+        return posted_ids.has_video(vkey)
     if not isinstance(vkey, str) or not vkey.startswith("vhash:"):
         return False
-    if vkey in posted_ids:
+    if isinstance(posted_ids, set) and vkey in posted_ids:
         return True
-    mine = [p for p in vkey[6:].split(".") if p]
+    mine = _parse_vhash_frames(vkey)
     if len(mine) < VIDEO_MIN_FRAME_MATCHES:
         return False
     for existing in posted_ids:
         if not isinstance(existing, str) or not existing.startswith("vhash:"):
             continue
-        theirs = [p for p in existing[6:].split(".") if p]
-        if _vhash_frame_hits(mine, theirs, VIDEO_DHASH_MAX_DISTANCE) >= VIDEO_MIN_FRAME_MATCHES:
+        theirs = _parse_vhash_frames(existing)
+        if _parsed_vhash_hits(mine, theirs, VIDEO_DHASH_MAX_DISTANCE) >= VIDEO_MIN_FRAME_MATCHES:
             return True
     return False
 
 
-def perceptual_keys_known(keys: list[str], posted_ids: set) -> bool:
+def perceptual_keys_known(keys: list[str], posted_ids: PerceptualIndex | Iterable[str]) -> bool:
     """Wideo → video_is_known. Obraz → dhash vs dhash."""
+    if isinstance(posted_ids, PerceptualIndex):
+        return posted_ids.matches(keys)
     vkeys = [k for k in keys if isinstance(k, str) and k.startswith("vhash:")]
     if vkeys:
         return any(video_is_known(k, posted_ids) for k in vkeys)
@@ -311,7 +405,7 @@ def perceptual_keys_known(keys: list[str], posted_ids: set) -> bool:
     return any(is_known_dhash(k, posted_ids) for k in frames)
 
 
-def exact_media_keys(keys: list[str]) -> list[str]:
+def exact_media_keys(keys: Iterable[str]) -> list[str]:
     """Klucze dokładne przy pominiętym duplikacie (bez dhash/vhash)."""
     return [k for k in keys if isinstance(k, str) and k.startswith(EXACT_MEDIA_PREFIXES)]
 
@@ -393,11 +487,6 @@ def is_valid_upload_video(data: bytes, *, name: str = "", content_type: str = ""
     return False
 
 
-def is_video_media(data: bytes, *, name: str = "", content_type: str = "") -> bool:
-    """Walidowane wideo (nie samo rozszerzenie URL)."""
-    return is_valid_upload_video(data, name=name, content_type=content_type)
-
-
 def classify_media(data: bytes, *, name: str = "", content_type: str = "") -> str | None:
     """'video' | 'image' | None (odrzuć)."""
     if is_unsupported_video_hint(name=name, content_type=content_type):
@@ -409,6 +498,33 @@ def classify_media(data: bytes, *, name: str = "", content_type: str = "") -> st
     return None
 
 
+def analyze_media(
+    data: bytes,
+    *,
+    name: str = "",
+    content_type: str = "",
+    source_url: str = "",
+) -> MediaAnalysis | None:
+    """Jednokrotna walidacja + sha256 + dhash/vhash (+ rzeczywiste timestampy klatek)."""
+    kind = classify_media(data, name=name or source_url, content_type=content_type)
+    if kind is None:
+        return None
+    keys: list[str] = [media_hash_key(data)]
+    vhash_frames: list[dict] = []
+    if kind == "video":
+        vkeys, vhash_frames = video_perceptual_frames(data)
+        keys.extend(vkeys)
+    elif kind == "image":
+        dhash = image_dhash_key(data)
+        if dhash:
+            keys.append(dhash)
+    if source_url:
+        nk = normalized_media_url(source_url)
+        if nk:
+            keys.append(f"url:{nk}")
+    return MediaAnalysis(kind=kind, keys=keys, vhash_frames=vhash_frames)
+
+
 def media_fingerprint_keys(
     data: bytes,
     *,
@@ -417,14 +533,10 @@ def media_fingerprint_keys(
     source_url: str = "",
 ) -> list[str]:
     """sha256 + dhash/vhash (+ opcjonalnie url:)."""
-    keys: list[str] = [media_hash_key(data)]
-    kind = classify_media(data, name=name or source_url, content_type=content_type)
-    if kind == "video":
-        keys.extend(video_perceptual_keys(data))
-    elif kind == "image":
-        dhash = image_dhash_key(data)
-        if dhash:
-            keys.append(dhash)
+    analysis = analyze_media(data, name=name, content_type=content_type, source_url=source_url)
+    if analysis is not None:
+        return analysis.keys
+    keys = [media_hash_key(data)]
     if source_url:
         nk = normalized_media_url(source_url)
         if nk:

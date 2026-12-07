@@ -5,7 +5,7 @@ Jednorazowe czyszczenie kanałów discord-pull:
   - opcjonalnie --seed-posted: dopisuje sha256/dhash/vhash/url do historii (bez usuwania)
 
 Domyślnie dry-run. Usuwanie:  python cleanup_channels.py --apply
-Zakres: wszystkie channel_id z sources.json (wiadomości feed-bot / podanego autora).
+Zakres: wszystkie channel_id z D1 (/state) albo sources.json (wiadomości feed-bot / podanego autora).
 
 Token: DISCORD_TOKEN / .dev.vars, albo ../dcInfo/main.py (TOKEN=).
 
@@ -17,31 +17,30 @@ Token: DISCORD_TOKEN / .dev.vars, albo ../dcInfo/main.py (TOKEN=).
 from __future__ import annotations
 
 import argparse
+import csv
+from datetime import datetime, timezone
 import json
 import os
-import re
-import sys
-import time
-from datetime import datetime, timezone
 from pathlib import Path
+import re
+import time
 from urllib.parse import urlparse
 
 import requests
 
-from bot import (
-    SOURCES_FILE,
-    STATE_FILE,
-    discord_api,
-    download_file_within_limit,
-    load_sources,
+from config import SOURCES_FILE, STATE_FILE, load_dev_vars, read_json, write_json_atomic
+from dedup_client import create_dedup_client
+from http_client import discord_api, download_file_within_limit
+from media_dedup import (
+    PerceptualIndex,
+    dhash_distance,
+    exact_media_keys,
     media_fingerprint_keys,
     normalized_media_url,
-    perceptual_keys_known,
-    push_remote_state,
     redgifs_id_from_url,
-    trim_posted_history,
-    use_remote_state,
+    video_is_known,
 )
+from state_store import StateStore, trim_posted_history
 
 # Autor postów feeda (discord-pull); cleanup często leci innym botem z Manage Messages
 FEED_BOT_ID = "1575225909479473416"
@@ -60,29 +59,18 @@ REDDIT_HOSTS = (
 LINK_HOSTS = REDDIT_HOSTS + ("redgifs.com", "www.redgifs.com", "i.imgur.com", "imgur.com")
 
 
+def _is_source_host(url: str) -> bool:
+    host = urlparse(url).netloc.lower()
+    return any(h in host for h in LINK_HOSTS)
+
+
 def resolve_token() -> str:
+    load_dev_vars()
     token = (os.environ.get("DISCORD_TOKEN") or "").strip()
     if token:
         return token
 
-    # .dev.vars w katalogu discord-pull (jak bot.load_dev_vars) — ładuje wszystkie klucze
     root = Path(__file__).resolve().parent
-    dev_vars = root / ".dev.vars"
-    if dev_vars.is_file():
-        for raw in dev_vars.read_text(encoding="utf-8").splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, _, value = line.partition("=")
-            key = key.strip()
-            value = value.strip().strip('"').strip("'")
-            if key and key not in os.environ:
-                os.environ[key] = value
-        token = (os.environ.get("DISCORD_TOKEN") or "").strip()
-        if token:
-            return token
-
-    # Lokalny token: discordBot/dcInfo/main.py (katalog nad discord-pull)
     for candidate in (root / "dcInfo" / "main.py", root.parent / "dcInfo" / "main.py"):
         if not candidate.is_file():
             continue
@@ -99,12 +87,12 @@ def resolve_token() -> str:
     )
 
 
-def channel_ids() -> list[str]:
-    sources = load_sources()
+def channel_ids(state: StateStore) -> list[str]:
+    sources = state.load_sources()
     ids = sorted({c for *_, c in sources if c})
     if ids:
         return ids
-    data = json.load(open(SOURCES_FILE, encoding="utf-8"))
+    data = read_json(SOURCES_FILE, {})
     return sorted({str(s["channel_id"]) for s in data.get("sources", []) if s.get("channel_id")})
 
 
@@ -114,7 +102,7 @@ def fetch_author_messages(channel_id: str, author_id: str, headers: dict, limit:
     before = None
     while len(out) < limit:
         batch_size = min(100, limit - len(out))
-        params = {"limit": batch_size}
+        params: dict = {"limit": batch_size}
         if before:
             params["before"] = before
         r = discord_api("GET", f"/channels/{channel_id}/messages", headers=headers, params=params)
@@ -147,9 +135,8 @@ def message_urls(msg: dict) -> list[str]:
         if att.get("proxy_url"):
             urls.append(att["proxy_url"])
     for emb in msg.get("embeds") or []:
-        for key in ("url",):
-            if emb.get(key):
-                urls.append(emb[key])
+        if emb.get("url"):
+            urls.append(emb["url"])
         for nested in ("thumbnail", "image", "video"):
             obj = emb.get(nested) or {}
             if obj.get("url"):
@@ -158,12 +145,14 @@ def message_urls(msg: dict) -> list[str]:
 
 
 def fingerprint_message(msg: dict) -> set[str]:
-    """Klucze dedupu dla wiadomości — ta sama logika co bot.media_fingerprint_keys."""
+    """Klucze dedupu dla wiadomości — pomija efemeryczne URL-e cdn.discordapp.com."""
     keys: set[str] = set()
     for att in msg.get("attachments") or []:
         url = att.get("url") or att.get("proxy_url")
         if not url:
             continue
+        # Nie zapisuj url:cdn.discordapp.com/... — nigdy nie wystąpią w źródłach Reddit/RedGifs
+        src_url = url if _is_source_host(url) else ""
         downloaded = download_file_within_limit(url)
         if downloaded:
             data, dl_ctype = downloaded
@@ -172,11 +161,11 @@ def fingerprint_message(msg: dict) -> set[str]:
                     data,
                     name=att.get("filename") or url,
                     content_type=att.get("content_type") or dl_ctype or "",
-                    source_url=url,
+                    source_url=src_url,
                 )
             )
-        else:
-            nk = normalized_media_url(url)
+        elif src_url:
+            nk = normalized_media_url(src_url)
             if nk:
                 keys.add(f"url:{nk}")
         time.sleep(0.05)
@@ -185,30 +174,32 @@ def fingerprint_message(msg: dict) -> set[str]:
         host = urlparse(url).netloc.lower()
         if "redgifs.com" in host:
             keys.add(f"redgifs:{redgifs_id_from_url(url)}")
-        nk = normalized_media_url(url)
-        if nk and any(h in host for h in LINK_HOSTS):
-            keys.add(f"url:{nk}")
+        if _is_source_host(url):
+            nk = normalized_media_url(url)
+            if nk:
+                keys.add(f"url:{nk}")
     return keys
 
 
-def is_duplicate_fingerprint(fps: set[str], seen_keys: set[str]) -> bool:
+def is_duplicate_fingerprint(
+    fps: set[str], seen_keys: set[str], seen_perceptual: PerceptualIndex
+) -> bool:
     if fps & seen_keys:
         return True
-    # Wideo / obrazy: ta sama konserwatywna reguła co w bot.py (wideo ≠ 1 klatka)
-    return perceptual_keys_known(sorted(fps), seen_keys)
+    return seen_perceptual.matches(fps)
 
 
 def link_is_broken(url: str) -> bool:
-    host = urlparse(url).netloc.lower()
-    if not any(h in host for h in LINK_HOSTS):
+    if not _is_source_host(url):
         return False
+    host = urlparse(url).netloc.lower()
     try:
-        # HEAD często blokowane — GET z małym timeoutem
-        r = requests.get(url, timeout=15, allow_redirects=True, headers={"User-Agent": "discord-pull-cleanup/1.0"})
+        r = requests.get(
+            url, timeout=15, allow_redirects=True, headers={"User-Agent": "discord-pull-cleanup/1.0"}
+        )
         if r.status_code in (404, 410, 451):
             return True
         if r.status_code >= 400:
-            # Reddit bywa kapryśny; sprawdź treść
             text = (r.text or "")[:8000].lower()
             markers = (
                 "page not found",
@@ -230,14 +221,10 @@ def link_is_broken(url: str) -> bool:
 
 def message_has_broken_reddit_link(msg: dict) -> bool:
     """True gdy wiadomość opiera się na linku Reddit/RedGifs i ten link jest martwy."""
-    urls = [u for u in message_urls(msg) if any(h in urlparse(u).netloc.lower() for h in LINK_HOSTS)]
-    if not urls:
-        return False
-    # Załączniki Discord CDN nie są „broken reddit”
-    if msg.get("attachments") and not any("reddit" in urlparse(u).netloc.lower() or "redgifs" in urlparse(u).netloc.lower() for u in urls):
-        return False
-    # Jeśli wszystkie linki źródłowe są martwe (i nie ma żywego załącznika)
     if msg.get("attachments"):
+        return False
+    urls = [u for u in message_urls(msg) if _is_source_host(u)]
+    if not urls:
         return False
     broken = 0
     for url in urls:
@@ -260,7 +247,6 @@ def delete_messages(channel_id: str, message_ids: list[str], headers: dict, appl
         return len(message_ids)
 
     deleted = 0
-    # Bulk delete: 2–100 wiadomości młodszych niż 14 dni
     young = [m for m in message_ids if snowflake_age_days(m) < 13.5]
     old = [m for m in message_ids if snowflake_age_days(m) >= 13.5]
 
@@ -318,31 +304,41 @@ def clean_channel(
     print(f"  wiadomości feed-bot: {len(messages)}", flush=True)
 
     seen_keys: set[str] = set()
+    seen_perceptual = PerceptualIndex()
     dup_ids: list[str] = []
     broken_ids: list[str] = []
-
     collected_keys: set[str] = set()
+    exact_groups: list[list[str]] = []
+
     for msg in messages:
         mid = msg["id"]
         fps = fingerprint_message(msg)
-        if is_duplicate_fingerprint(fps, seen_keys):
+        msg_exact = exact_media_keys(sorted(fps))
+        if msg_exact:
+            exact_groups.append(msg_exact)
+
+        if is_duplicate_fingerprint(fps, seen_keys, seen_perceptual):
             dup_ids.append(mid)
             print(f"  DUP  {mid} keys={sorted(fps)[:3]}", flush=True)
             collected_keys |= fps
             continue
         if fps:
             seen_keys |= fps
+            seen_perceptual.update(fps)
             collected_keys |= fps
 
         if check_dead and message_has_broken_reddit_link(msg):
             broken_ids.append(mid)
             print(f"  DEAD {mid} {(msg.get('content') or '')[:80]}", flush=True)
 
-    # uniknij podwójnego usunięcia
-    broken_ids = [m for m in broken_ids if m not in set(dup_ids)]
+    dup_set = set(dup_ids)
+    broken_ids = [m for m in broken_ids if m not in dup_set]
     to_delete = list(dict.fromkeys(dup_ids + broken_ids))
     n = delete_messages(channel_id, to_delete, headers, apply)
-    print(f"  do usunięcia: {len(dup_ids)} dup + {len(broken_ids)} dead" + (f" → usunięto {n}" if apply else " (dry-run)"))
+    print(
+        f"  do usunięcia: {len(dup_ids)} dup + {len(broken_ids)} dead"
+        + (f" → usunięto {n}" if apply else " (dry-run)")
+    )
     return {
         "channel": channel_id,
         "scanned": len(messages),
@@ -350,19 +346,18 @@ def clean_channel(
         "dead": len(broken_ids),
         "deleted": n,
         "keys": collected_keys,
+        "exact_groups": exact_groups,
     }
 
 
-def seed_posted(keys: set[str]) -> int:
-    if use_remote_state():
-        from bot import fetch_remote_state
-
-        existing = list(fetch_remote_state(force=True).get("posted") or [])
+def seed_posted(state: StateStore, keys: set[str]) -> int:
+    if state.is_remote:
+        existing = list(state.fetch_remote(force=True).get("posted") or [])
         before = len(existing)
         existing_set = set(existing)
         delta = [k for k in sorted(keys) if k not in existing_set]
         if delta:
-            push_remote_state(posted_add=delta)
+            state.push_remote(posted_add=delta)
         print(f"D1 posted: +{len(delta)} nowych kluczy (było {before})")
         return len(delta)
 
@@ -375,8 +370,6 @@ def seed_posted(keys: set[str]) -> int:
         existing = []
     before = len(existing)
     merged = trim_posted_history(existing + sorted(keys))
-    from bot import write_json_atomic
-
     write_json_atomic(str(path), merged)
     added = len(merged) - before
     print(f"posted.json: {before} → {len(merged)} (+{max(0, added)} netto po trim)")
@@ -384,8 +377,6 @@ def seed_posted(keys: set[str]) -> int:
 
 
 def write_audit_csv(path: str, rows: list[dict]) -> None:
-    import csv
-
     fields = ["channel_id", "message_a", "message_b", "kind", "distance", "key_a", "key_b", "label"]
     with open(path, "w", encoding="utf-8", newline="") as f:
         w = csv.DictWriter(f, fieldnames=fields)
@@ -397,8 +388,6 @@ def write_audit_csv(path: str, rows: list[dict]) -> None:
 
 def audit_channel(channel_id: str, author_id: str, headers: dict, limit: int) -> list[dict]:
     """Pary exact / near-dup bez usuwania — do ręcznego etykietowania."""
-    from media_dedup import dhash_distance, video_is_known
-
     messages = fetch_author_messages(channel_id, author_id, headers, limit)
     entries: list[tuple[str, set[str]]] = []
     for msg in messages:
@@ -425,7 +414,6 @@ def audit_channel(channel_id: str, author_id: str, headers: dict, limit: int) ->
                     }
                 )
                 continue
-            # near dhash
             da = [k for k in fa if k.startswith("dhash:")]
             db = [k for k in fb if k.startswith("dhash:")]
             best = None
@@ -467,7 +455,7 @@ def audit_channel(channel_id: str, author_id: str, headers: dict, limit: int) ->
     return rows
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Cleanup duplicate / dead discord-pull messages")
     parser.add_argument("--apply", action="store_true", help="Really delete (default is dry-run)")
     parser.add_argument("--seed-posted", action="store_true", help="Write sha256/dhash/vhash/url keys into posted history")
@@ -480,6 +468,7 @@ def main():
     args = parser.parse_args()
 
     token = resolve_token()
+    state = StateStore.from_env()
     headers = {
         "Authorization": f"Bot {token}",
         "User-Agent": "DiscordBot (https://github.com/WojciechGalant1/discord-pull, cleanup)",
@@ -495,7 +484,7 @@ def main():
         f"{' + DUPS-ONLY' if args.dups_only else ''} | max={args.max}",
         flush=True,
     )
-    channels = args.channel or channel_ids()
+    channels = args.channel or channel_ids(state)
     print(f"Kanały: {len(channels)}", flush=True)
 
     if args.audit:
@@ -510,6 +499,7 @@ def main():
 
     summary = []
     all_keys: set[str] = set()
+    all_exact_groups: list[list[str]] = []
     for ch in channels:
         try:
             result = clean_channel(
@@ -517,21 +507,19 @@ def main():
             )
             summary.append(result)
             all_keys |= result.get("keys") or set()
+            all_exact_groups.extend(result.get("exact_groups") or [])
         except Exception as e:
             print(f"  BŁĄD: {e}", flush=True)
             summary.append({"channel": ch, "error": str(e)})
 
     if args.seed_posted and all_keys:
-        seed_posted(all_keys)
+        seed_posted(state, all_keys)
         try:
-            from dedup_client import get_dedup_client
-
-            client = get_dedup_client()
-            if client:
-                exact = sorted(k for k in all_keys if k.startswith(("sha256:", "url:", "redgifs:")))
-                print(f"D1 migrate seed exact keys: {len(exact)}", flush=True)
-                for i in range(0, len(exact), 500):
-                    print(client.migrate_posted(exact[i : i + 500]), flush=True)
+            client = create_dedup_client()
+            if client and all_exact_groups:
+                print(f"D1 migrate seed message groups: {len(all_exact_groups)}", flush=True)
+                for i in range(0, len(all_exact_groups), 250):
+                    print(client.migrate_posted(groups=all_exact_groups[i : i + 250]), flush=True)
         except Exception as e:
             print(f"D1 seed migrate skipped: {e}", flush=True)
 

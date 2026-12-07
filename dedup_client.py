@@ -1,34 +1,31 @@
-"""Klient API /v1/fp/* (trwały indeks dedupu w D1)."""
+"""Klient API /v1/fp/* (trwały indeks dedupu w Cloudflare D1) oraz lokalny cache perceptual."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import os
-import time
 import uuid
 from typing import Any
-from urllib.parse import quote
 
 import requests
 
+from http_client import request_with_retries
 from media_dedup import exact_media_keys
 
 ALGO_DHASH = "dhash16-v1"
 ALGO_VHASH = "vhash-frames-v1"
+# Przybliżone timestampy awaryjne (gdy przekazywany jest sam string vhash: bez metadanych ffprobe)
+VIDEO_FALLBACK_POS_MS = (1000, 5000, 9000)
 
 
 def get_dedup_backend() -> str:
-    """Aktualna wartość z os.environ (po load_dev_vars / $env)."""
-    return (os.environ.get("DEDUP_BACKEND") or "json").strip().lower() or "json"
+    """Obsługiwane tryby: 'json' (domyślny) oraz 'd1'."""
+    raw = (os.environ.get("DEDUP_BACKEND") or "json").strip().lower()
+    return "d1" if raw == "d1" else "json"
 
 
 def dedup_enabled() -> bool:
-    return get_dedup_backend() in ("d1", "shadow")
-
-
-def use_d1_decisions() -> bool:
-    """True gdy decyzje D1 faktycznie blokują wysyłkę."""
     return get_dedup_backend() == "d1"
 
 
@@ -53,36 +50,59 @@ def keys_from_fingerprint_list(keys: list[str]) -> list[dict]:
     return out
 
 
-def perceptual_payload(keys: list[str]) -> tuple[list[dict], list[dict]]:
+def perceptual_payload(
+    keys: list[str], vhash_frames: list[dict] | None = None
+) -> tuple[list[dict], list[dict]]:
+    """Buduje listy perceptual (dhash) i vhash_frames do zapisu w D1."""
     perc: list[dict] = []
     frames: list[dict] = []
     for k in keys:
         if k.startswith("dhash:"):
             perc.append({"type": "dhash", "value": k[6:], "algo": ALGO_DHASH})
-        elif k.startswith("vhash:"):
-            parts = [p for p in k[6:].split(".") if p]
-            for i, h in enumerate(parts):
+
+    if vhash_frames:
+        for f in vhash_frames:
+            h = str(f.get("hash") or "")
+            if not h:
+                continue
+            idx = int(f["frame_idx"])
+            frames.append(
+                {
+                    "frame_idx": idx,
+                    "hash": h,
+                    "algo": str(f.get("algo") or ALGO_VHASH),
+                    "timestamp_ms": int(f.get("timestamp_ms", idx * 1000)),
+                }
+            )
+        return perc, frames
+
+    for k in keys:
+        if k.startswith("vhash:"):
+            # Zachowaj oryginalny indeks klatki (0/1/2), nawet jeśli jedna z klatek była pusta
+            for i, h in enumerate(k[6:].split(".")):
+                if not h:
+                    continue
                 frames.append(
                     {
                         "frame_idx": i,
                         "hash": h,
                         "algo": ALGO_VHASH,
-                        "timestamp_ms": int(VIDEO_POS_MS[i]) if i < len(VIDEO_POS_MS) else i * 1000,
+                        "timestamp_ms": VIDEO_FALLBACK_POS_MS[i]
+                        if i < len(VIDEO_FALLBACK_POS_MS)
+                        else i * 1000,
                     }
                 )
     return perc, frames
 
 
-# Pozycje klatek ~10/50/90% — timestamp przybliżony gdy brak duration
-VIDEO_POS_MS = (100, 500, 900)
-
-
-def request_hash_for_claim(exact_keys: list[dict], channel_id: str | None, media_id: str | None = None) -> str:
+def request_hash_for_claim(
+    exact_keys: list[dict], channel_id: str | None, media_id: str | None = None
+) -> str:
     keys = sorted(
         [
             {
                 "type": k["type"],
-                "value": k["value"],
+                "value": k["value"].lower() if k["type"] == "redgifs" else k["value"],
                 "key_strength": k.get("key_strength") or ("weak" if k["type"] == "url" else "strong"),
                 "algo": k.get("algo") or "",
             }
@@ -90,14 +110,6 @@ def request_hash_for_claim(exact_keys: list[dict], channel_id: str | None, media
         ],
         key=lambda x: f"{x['type']}:{x['value']}",
     )
-    canonical = json.dumps(
-        {"exact_keys": keys, "channel_id": channel_id, "media_id": media_id},
-        separators=(",", ":"),
-        ensure_ascii=False,
-    )
-    # Worker hashes UTF-8 JSON with same field order — mirror hashClaimPayload structure
-    # Worker uses JSON.stringify which keeps object key insertion order from our built object.
-    # Rebuild like worker:
     canonical = json.dumps(
         {
             "exact_keys": keys,
@@ -116,7 +128,7 @@ class DedupClient:
         self.secret = secret
         self.session = requests.Session()
 
-    def _headers(self) -> dict:
+    def _headers(self) -> dict[str, str]:
         return {
             "Authorization": f"Bearer {self.secret}",
             "Content-Type": "application/json",
@@ -124,37 +136,25 @@ class DedupClient:
         }
 
     def _post(self, path: str, body: dict, timeout: int = 60, retries: int = 3) -> dict:
-        """POST z ponowieniami przy błędach sieci / 5xx.
+        """POST z ponowieniami przy błędach sieci / 429 / 5xx (idempotentne po operation_id)."""
+        try:
+            r = request_with_retries(
+                "POST",
+                f"{self.base}{path}",
+                session=self.session,
+                headers=self._headers(),
+                json=body,
+                timeout=timeout,
+                retries=retries,
+                backoff=1.0,
+            )
+        except requests.RequestException as exc:
+            return {"ok": False, "error": "network", "reason": str(exc)[:200]}
 
-        Bezpieczne: operacje /v1/fp/* są idempotentne po operation_id (ten sam body przy retry).
-        """
-        last_exc: Exception | None = None
-        for attempt in range(retries):
-            try:
-                r = self.session.post(f"{self.base}{path}", headers=self._headers(), json=body, timeout=timeout)
-            except requests.RequestException as exc:
-                last_exc = exc
-                time.sleep(1.5 * (attempt + 1))
-                continue
-            if r.status_code >= 500 and attempt + 1 < retries:
-                time.sleep(1.5 * (attempt + 1))
-                continue
-            try:
-                data = r.json()
-            except Exception:
-                data = {"ok": False, "error": "bad_json", "http_status": r.status_code, "text": r.text[:200]}
-            if not isinstance(data, dict):
-                data = {"ok": False, "error": "bad_json"}
-            data.setdefault("http_status", r.status_code)
-            return data
-        return {"ok": False, "error": "network", "reason": str(last_exc)[:200]}
-
-    def _get(self, path: str, timeout: int = 30) -> dict:
-        r = self.session.get(f"{self.base}{path}", headers=self._headers(), timeout=timeout)
         try:
             data = r.json()
         except Exception:
-            data = {"ok": False, "error": "bad_json", "http_status": r.status_code}
+            data = {"ok": False, "error": "bad_json", "http_status": r.status_code, "text": r.text[:200]}
         if not isinstance(data, dict):
             data = {"ok": False, "error": "bad_json"}
         data.setdefault("http_status", r.status_code)
@@ -174,13 +174,23 @@ class DedupClient:
     def release(self, operation_id: str, request_hash: str) -> dict:
         return self._post("/v1/fp/release", {"operation_id": operation_id, "request_hash": request_hash})
 
-    def begin_publish(self, operation_id: str, request_hash: str, discord_nonce: str | None = None) -> dict:
+    def begin_publish(
+        self,
+        operation_id: str,
+        request_hash: str,
+        *,
+        discord_nonce: str | None = None,
+        lease_owner: str | None = None,
+        lease_version: int | None = None,
+    ) -> dict:
         return self._post(
             "/v1/fp/begin-publish",
             {
                 "operation_id": operation_id,
                 "request_hash": request_hash,
                 "discord_nonce": discord_nonce,
+                "lease_owner": lease_owner,
+                "lease_version": lease_version,
             },
         )
 
@@ -239,11 +249,15 @@ class DedupClient:
     def decision(self, **kwargs) -> dict:
         return self._post("/v1/fp/decision", kwargs)
 
-    def lookup_exact(self, type_: str, value: str) -> dict:
-        return self._get(f"/v1/fp/exact?type={quote(type_)}&value={quote(value)}")
-
-    def migrate_posted(self, keys: list[str]) -> dict:
-        return self._post("/v1/fp/migrate-posted", {"keys": keys}, timeout=120)
+    def migrate_posted(
+        self, keys: list[str] | None = None, *, groups: list[list[str]] | None = None
+    ) -> dict:
+        body: dict[str, Any] = {}
+        if keys:
+            body["keys"] = keys
+        if groups:
+            body["groups"] = groups
+        return self._post("/v1/fp/migrate-posted", body, timeout=120)
 
     def expire_pending(self) -> dict:
         return self._post("/v1/fp/expire", {})
@@ -261,16 +275,34 @@ class DedupClient:
         return self._post("/v1/fp/vhash/list", body, timeout=90)
 
 
+def create_dedup_client() -> DedupClient | None:
+    """Tworzy klienta D1 dedup gdy DEDUP_BACKEND=d1 i skonfigurowano STATE_API_URL/STATE_SECRET."""
+    if not dedup_enabled():
+        return None
+    base = (os.environ.get("STATE_API_URL") or "").rstrip("/")
+    secret = (os.environ.get("STATE_SECRET") or "").strip()
+    if not base or not secret:
+        return None
+    return DedupClient(base, secret)
+
+
+def classify_discord_error(status_code: int | None, *, after_send: bool) -> str:
+    """Zwraca hard_fail | ambiguous | retry."""
+    if status_code is None:
+        return "ambiguous"
+    if status_code in (400, 401, 403, 404):
+        return "hard_fail"
+    if status_code == 429:
+        return "retry"
+    if status_code >= 500:
+        return "ambiguous"
+    if after_send and status_code != 200:
+        return "ambiguous"
+    return "hard_fail"
+
+
 # ---------------------------------------------------------------------------
 # Indeks perceptual z D1 (dhash obrazów + klatki vhash wideo)
-#
-# Bez tego przy DEDUP_BACKEND=d1 porównanie perceptual szło wyłącznie po meta.posted,
-# a fingerprinty zapisywane w finalize do perceptual_fingerprints / vhash_frame nigdy
-# nie były czytane → re-upload RedGifs (nowe ID, inne bajty) i przekodowane obrazy
-# przechodziły jako "nowe".
-#
-# Cache (.dedup_cache/, przywracany przez actions/cache) tylko przyspiesza: trzyma
-# kursory rowid i pobiera z D1 wyłącznie przyrost. Uszkodzony cache → pełne pobranie.
 # ---------------------------------------------------------------------------
 
 _CACHE_VERSION = 1
@@ -317,7 +349,6 @@ def _sync_rows(fetch, cursor_key: str, cache: dict, on_row) -> bool:
             raise RuntimeError(f"D1 list error: {res.get('error')} {res.get('reason') or ''}".strip())
         rows = res.get("rows") or []
         if res.get("cursor") != "rowid":
-            # Stary Worker (bez after_id) — tryb since, bez trwałego cache
             if rowid_mode:
                 rowid_mode = False
                 after = 0
@@ -337,7 +368,7 @@ def _sync_rows(fetch, cursor_key: str, cache: dict, on_row) -> bool:
     return rowid_mode
 
 
-def load_perceptual_index(client: "DedupClient") -> set[str]:
+def load_perceptual_index(client: DedupClient) -> set[str]:
     """Zwraca klucze dhash:/vhash: wszystkich opublikowanych mediów z D1."""
     cache = _load_cache()
     dhash: dict[str, list[str]] = cache["dhash"]
@@ -369,34 +400,3 @@ def load_perceptual_index(client: "DedupClient") -> set[str]:
         if ordered:
             keys.add("vhash:" + ".".join(ordered))
     return keys
-
-
-_CLIENT: DedupClient | None = None
-
-
-def get_dedup_client() -> DedupClient | None:
-    global _CLIENT
-    if not dedup_enabled():
-        return None
-    base = (os.environ.get("STATE_API_URL") or "").rstrip("/")
-    secret = (os.environ.get("STATE_SECRET") or "").strip()
-    if not base or not secret:
-        return None
-    if _CLIENT is None:
-        _CLIENT = DedupClient(base, secret)
-    return _CLIENT
-
-
-def classify_discord_error(status_code: int | None, *, after_send: bool) -> str:
-    """Zwraca hard_fail | ambiguous | retry."""
-    if status_code is None:
-        return "ambiguous"
-    if status_code in (400, 401, 403, 404):
-        return "hard_fail"
-    if status_code == 429:
-        return "retry"
-    if status_code >= 500:
-        return "ambiguous"
-    if after_send and status_code != 200:
-        return "ambiguous"
-    return "hard_fail"

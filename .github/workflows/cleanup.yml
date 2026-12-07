@@ -34,6 +34,8 @@ jobs:
       - name: Run cleanup
         env:
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          STATE_API_URL: ${{ secrets.STATE_API_URL }}
+          STATE_SECRET: ${{ secrets.STATE_SECRET }}
         run: |
           if [ "${{ inputs.apply }}" = "apply" ]; then
             python cleanup_channels.py --apply --max ${{ inputs.max }}

@@ -3,19 +3,35 @@
  * Kontrakt API: /v1/fp/*
  */
 
+import { isD1QuotaError, json } from "./shared.js";
+
 const PENDING_EXPIRE_MS = 10 * 60 * 1000;
 const PUBLISHING_EXPIRE_MS = 15 * 60 * 1000;
 const UNCERTAIN_EXPIRE_MS = 30 * 60 * 1000;
 const LEASE_DEFAULT_MS = 3 * 60 * 1000;
 const DECISIONS_TTL_MS = 180 * 24 * 60 * 60 * 1000;
+const EXACT_QUERY_CHUNK = 40; // 2 bindy na klucz → 80 parametrów (< limit 100 w D1)
+const EXACT_TYPES = new Set(["sha256", "url", "redgifs"]);
 
 function nowMs() {
   return Date.now();
 }
 
 function strengthForType(type) {
-  if (type === "url") return "weak";
-  return "strong";
+  return type === "url" ? "weak" : "strong";
+}
+
+function normalizeKeyObject(typeRaw, valueRaw, keyStrengthRaw, algoRaw = "") {
+  const type = String(typeRaw || "").trim();
+  let value = String(valueRaw || "").trim();
+  if (!type || !value) return null;
+  if (type === "redgifs") value = value.toLowerCase();
+  return {
+    type,
+    value,
+    key_strength: keyStrengthRaw === "weak" || type === "url" ? "weak" : strengthForType(type),
+    algo: String(algoRaw || ""),
+  };
 }
 
 function normalizeExactKeys(keys) {
@@ -23,20 +39,22 @@ function normalizeExactKeys(keys) {
   const seen = new Set();
   for (const k of keys || []) {
     if (!k || typeof k !== "object") continue;
-    const type = String(k.type || "").trim();
-    const value = String(k.value || "").trim();
-    if (!type || !value) continue;
-    const id = `${type}:${value}`;
+    const norm = normalizeKeyObject(k.type, k.value, k.key_strength, k.algo);
+    if (!norm) continue;
+    const id = `${norm.type}:${norm.value}`;
     if (seen.has(id)) continue;
     seen.add(id);
-    out.push({
-      type,
-      value,
-      key_strength: k.key_strength === "weak" || type === "url" ? "weak" : strengthForType(type),
-      algo: String(k.algo || ""),
-    });
+    out.push(norm);
   }
   return out.sort((a, b) => `${a.type}:${a.value}`.localeCompare(`${b.type}:${b.value}`));
+}
+
+function parseRawExactKey(raw) {
+  if (typeof raw !== "string" || !raw.includes(":")) return null;
+  const idx = raw.indexOf(":");
+  const type = raw.slice(0, idx).trim();
+  if (!EXACT_TYPES.has(type)) return null;
+  return normalizeKeyObject(type, raw.slice(idx + 1));
 }
 
 export async function sha256Hex(text) {
@@ -55,11 +73,6 @@ export async function hashClaimPayload(payload) {
   return sha256Hex(canonical);
 }
 
-function isD1QuotaError(err) {
-  const msg = String(err?.message || err || "");
-  return /daily row write limit|free tier|exceeded D1/i.test(msg);
-}
-
 export class DedupStore {
   constructor(db) {
     this.db = db;
@@ -75,6 +88,38 @@ export class DedupStore {
 
   run(sql, ...args) {
     return this.db.prepare(sql).bind(...args).run();
+  }
+
+  /**
+   * Pobiera wszystkie istniejące wiersze exact_fingerprints wraz ze stanem holda i publikacji
+   * w jednym zapytaniu na paczkę (zamiast 3 pętli N+1 SELECT).
+   */
+  async _fetchExactRows(keys) {
+    const map = new Map();
+    if (!keys.length) return map;
+
+    for (let i = 0; i < keys.length; i += EXACT_QUERY_CHUNK) {
+      const part = keys.slice(i, i + EXACT_QUERY_CHUNK);
+      const clauses = part.map(() => "(ef.type = ? AND ef.value = ?)").join(" OR ");
+      const binds = [];
+      for (const k of part) {
+        binds.push(k.type, k.value);
+      }
+      const rows = await this.all(
+        `SELECT ef.type, ef.value, ef.media_id, ef.key_strength, ef.claim_operation_id,
+                op.status AS hold_status, op.updated_at AS hold_updated_at,
+                EXISTS(SELECT 1 FROM publications p WHERE p.media_id = ef.media_id LIMIT 1) AS has_pub,
+                EXISTS(SELECT 1 FROM operations o2 WHERE o2.media_id = ef.media_id AND o2.status = 'published' LIMIT 1) AS has_op_pub
+         FROM exact_fingerprints ef
+         LEFT JOIN operations op ON op.operation_id = ef.claim_operation_id
+         WHERE ${clauses}`,
+        ...binds,
+      );
+      for (const r of rows) {
+        map.set(`${r.type}:${r.value}`, r);
+      }
+    }
+    return map;
   }
 
   async claim(body) {
@@ -107,37 +152,41 @@ export class DedupStore {
       };
     }
 
-    // Resolve media_ids pointed by existing exact keys
+    const rowMap = await this._fetchExactRows(keys);
     const mediaIds = new Set();
     const conflicts = [];
+    const releasedStaleOps = new Set();
+
     for (const k of keys) {
-      const row = await this.first(
-        "SELECT media_id, claim_operation_id FROM exact_fingerprints WHERE type = ? AND value = ?",
-        k.type,
-        k.value,
-      );
+      const keyId = `${k.type}:${k.value}`;
+      const row = rowMap.get(keyId);
       if (!row) continue;
+
       if (row.claim_operation_id && row.claim_operation_id !== operationId) {
-        const op = await this.first(
-          "SELECT status, updated_at FROM operations WHERE operation_id = ?",
-          row.claim_operation_id,
-        );
-        if (op && (op.status === "pending" || op.status === "publishing" || op.status === "uncertain")) {
+        const holdStatus = releasedStaleOps.has(row.claim_operation_id) ? "released" : row.hold_status;
+        if (holdStatus === "pending" || holdStatus === "publishing" || holdStatus === "uncertain") {
+          const op = { status: holdStatus, updated_at: row.hold_updated_at };
           if (this._isStaleHold(op)) {
-            // Crash / killed Action left a hold — release and treat key as known fingerprint.
-            // Stale `pending` nigdy nie zaczął wysyłki → usuń klucze, które sam utworzył.
-            await this._releaseClaimKeys(row.claim_operation_id, { deleteOwn: op.status === "pending" });
+            await this._releaseClaimKeys(row.claim_operation_id, { deleteOwn: holdStatus === "pending" });
             await this.run(
               "UPDATE operations SET status = 'released', updated_at = ? WHERE operation_id = ?",
               nowMs(),
               row.claim_operation_id,
             );
-            const still = await this.first(
-              "SELECT media_id FROM exact_fingerprints WHERE type = ? AND value = ?",
-              k.type,
-              k.value,
-            );
-            if (!still) continue; // klucz porzuconego pending usunięty — nie wskazuje na żadne media
+            releasedStaleOps.add(row.claim_operation_id);
+            if (holdStatus === "pending") {
+              const still = await this.first(
+                "SELECT media_id FROM exact_fingerprints WHERE type = ? AND value = ?",
+                k.type,
+                k.value,
+              );
+              if (!still) {
+                rowMap.delete(keyId);
+                continue;
+              }
+            }
+            row.claim_operation_id = null;
+            row.hold_status = "released";
           } else {
             return {
               ok: false,
@@ -147,7 +196,7 @@ export class DedupStore {
               type: k.type,
               value: k.value,
               held_by: row.claim_operation_id,
-              held_status: op.status,
+              held_status: holdStatus,
             };
           }
         }
@@ -173,79 +222,62 @@ export class DedupStore {
       };
     }
 
-    // Key already known (published / remembered / migrated) → skip (no claim).
-    // Dotyczy też kluczy url: (i.redd.it / v.redd.it / imgur — kanoniczne, bez query).
-    // Wcześniej tylko strong blokował, więc ten sam URL z innymi bajtami (preview.redd.it
-    // przekodowany, inny wariant DASH) dostawał istniejący media_id i szedł ponownie.
+    // Klucz już znany (opublikowany / zapamiętany / zmigrowany) → skip (bez zakładania claimu).
     for (const k of keys) {
-      const row = await this.first(
-        "SELECT media_id, claim_operation_id FROM exact_fingerprints WHERE type = ? AND value = ?",
-        k.type,
-        k.value,
-      );
+      const row = rowMap.get(`${k.type}:${k.value}`);
       if (!row) continue;
-      const pub = await this.first(
-        "SELECT 1 AS x FROM publications WHERE media_id = ? LIMIT 1",
-        row.media_id,
-      );
-      const opPub = await this.first(
-        "SELECT 1 AS x FROM operations WHERE media_id = ? AND status = 'published' LIMIT 1",
-        row.media_id,
-      );
-      if (pub || opPub || !row.claim_operation_id) {
-        // Fingerprint exists without active foreign claim → treat as known published/remembered
-        if (!row.claim_operation_id || (await this._opTerminalOrPublished(row.claim_operation_id))) {
-          return {
-            ok: false,
-            error: "exact_exists",
-            status: 409,
-            media_id: row.media_id,
-            type: k.type,
-            value: k.value,
-          };
-        }
+      const terminalOrNoHold =
+        !row.claim_operation_id ||
+        !row.hold_status ||
+        row.hold_status === "published" ||
+        row.hold_status === "released";
+      if ((row.has_pub || row.has_op_pub || !row.claim_operation_id) && terminalOrNoHold) {
+        return {
+          ok: false,
+          error: "exact_exists",
+          status: 409,
+          media_id: row.media_id,
+          type: k.type,
+          value: k.value,
+        };
       }
     }
 
-    let mediaId = mediaIds.size === 1 ? [...mediaIds][0] : String(body.media_id || crypto.randomUUID());
+    const mediaId = mediaIds.size === 1 ? [...mediaIds][0] : String(body.media_id || crypto.randomUUID());
     const t = nowMs();
 
-    const stmts = [];
-    const mediaRow = await this.first("SELECT media_id FROM media WHERE media_id = ?", mediaId);
-    if (!mediaRow) {
-      stmts.push(
-        this.db.prepare(
-          "INSERT INTO media (media_id, created_at, updated_at) VALUES (?, ?, ?)",
-        ).bind(mediaId, t, t),
-      );
-    } else {
-      stmts.push(
-        this.db.prepare("UPDATE media SET updated_at = ? WHERE media_id = ?").bind(t, mediaId),
-      );
-    }
-
-    stmts.push(
-      this.db.prepare(
-        `INSERT INTO operations (
-          operation_id, media_id, request_hash, channel_id, status, claimed_by,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)`,
-      ).bind(operationId, mediaId, requestHash, channelId, claimedBy, t, t),
-    );
+    const stmts = [
+      this.db
+        .prepare(
+          `INSERT INTO media (media_id, created_at, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(media_id) DO UPDATE SET updated_at = excluded.updated_at`,
+        )
+        .bind(mediaId, t, t),
+      this.db
+        .prepare(
+          `INSERT INTO operations (
+            operation_id, media_id, request_hash, channel_id, status, claimed_by,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)`,
+        )
+        .bind(operationId, mediaId, requestHash, channelId, claimedBy, t, t),
+    ];
 
     for (const k of keys) {
       stmts.push(
-        this.db.prepare(
-          `INSERT INTO exact_fingerprints (
-            media_id, type, value, key_strength, algo, claim_operation_id, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(type, value) DO UPDATE SET
-            claim_operation_id = excluded.claim_operation_id,
-            media_id = excluded.media_id,
-            updated_at = excluded.updated_at
-          WHERE exact_fingerprints.claim_operation_id IS NULL
-             OR exact_fingerprints.claim_operation_id = excluded.claim_operation_id`,
-        ).bind(mediaId, k.type, k.value, k.key_strength, k.algo, operationId, t, t),
+        this.db
+          .prepare(
+            `INSERT INTO exact_fingerprints (
+              media_id, type, value, key_strength, algo, claim_operation_id, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(type, value) DO UPDATE SET
+              claim_operation_id = excluded.claim_operation_id,
+              media_id = excluded.media_id,
+              updated_at = excluded.updated_at
+            WHERE exact_fingerprints.claim_operation_id IS NULL
+               OR exact_fingerprints.claim_operation_id = excluded.claim_operation_id`,
+          )
+          .bind(mediaId, k.type, k.value, k.key_strength, k.algo, operationId, t, t),
       );
     }
 
@@ -256,7 +288,6 @@ export class DedupStore {
       if (isD1QuotaError(err)) {
         return { ok: false, error: "d1_quota", status: 503, reason };
       }
-      // Race: another claim took a key / transient D1 write error
       return {
         ok: false,
         error: "claim_conflict",
@@ -265,15 +296,12 @@ export class DedupStore {
       };
     }
 
-    // Verify all keys belong to this operation
+    // Weryfikacja atomowości all-or-nothing jednym zapytaniem
+    const afterMap = await this._fetchExactRows(keys);
     for (const k of keys) {
-      const row = await this.first(
-        "SELECT media_id, claim_operation_id FROM exact_fingerprints WHERE type = ? AND value = ?",
-        k.type,
-        k.value,
-      );
-      if (!row || row.media_id !== mediaId) {
-        await this._releaseClaimKeys(operationId);
+      const row = afterMap.get(`${k.type}:${k.value}`);
+      if (!row || row.media_id !== mediaId || row.claim_operation_id !== operationId) {
+        await this._releaseClaimKeys(operationId, { deleteOwn: true });
         await this.run(
           "UPDATE operations SET status = 'released', updated_at = ? WHERE operation_id = ?",
           t,
@@ -293,13 +321,6 @@ export class DedupStore {
     };
   }
 
-  async _opTerminalOrPublished(operationId) {
-    if (!operationId) return true;
-    const op = await this.first("SELECT status FROM operations WHERE operation_id = ?", operationId);
-    if (!op) return true;
-    return op.status === "published" || op.status === "released";
-  }
-
   _isStaleHold(op) {
     if (!op) return true;
     const age = nowMs() - Number(op.updated_at || 0);
@@ -313,7 +334,6 @@ export class DedupStore {
    * Zdejmuje hold z kluczy operacji. deleteOwn=true (release / hard_fail / stale pending):
    * dodatkowo usuwa wiersze, które ta operacja sama wstawiła (created_at == operations.created_at),
    * żeby nieudana wysyłka nie blokowała materiału na zawsze jako "exact_exists".
-   * Klucze istniejące wcześniej (inne media / migracja) zostają.
    */
   async _releaseClaimKeys(operationId, { deleteOwn = false } = {}) {
     if (deleteOwn) {
@@ -331,6 +351,28 @@ export class DedupStore {
       nowMs(),
       operationId,
     );
+  }
+
+  /**
+   * Weryfikuje fencing token dla kanału.
+   * requireActive=true (przed wysyłką): lease musi istnieć, nie być wygasły i należeć do ownera/wersji.
+   * requireActive=false (po wysyłce): odrzuca tylko gdy inny proces przejął już lease (wyższy lease_version).
+   */
+  async _checkLeaseFencing(channelId, leaseOwner, leaseVersion, { requireActive = false } = {}) {
+    if (leaseOwner == null || leaseVersion == null || !channelId) {
+      return { ok: true };
+    }
+    const lease = await this.first("SELECT * FROM channel_leases WHERE channel_id = ?", String(channelId));
+    if (!lease) {
+      return requireActive ? { ok: false, error: "stale_lease", status: 409 } : { ok: true };
+    }
+    if (lease.lease_owner !== String(leaseOwner) || Number(lease.lease_version) !== Number(leaseVersion)) {
+      return { ok: false, error: "stale_lease", status: 409 };
+    }
+    if (requireActive && Number(lease.lease_until) < nowMs()) {
+      return { ok: false, error: "stale_lease", status: 409 };
+    }
+    return { ok: true };
   }
 
   async release(body) {
@@ -352,13 +394,11 @@ export class DedupStore {
     if (op.status === "uncertain") {
       return { ok: false, error: "invalid_transition", status: 409, from: "uncertain", hint: "use reconcile" };
     }
-    // pending or publishing (hard fail path)
     if (op.status !== "pending" && op.status !== "publishing") {
       return { ok: false, error: "invalid_transition", status: 409, from: op.status };
     }
 
     const t = nowMs();
-    // pending: nic nie poszło; publishing: release woła bot tylko przy pewnym hard_fail
     await this._releaseClaimKeys(operationId, { deleteOwn: true });
     await this.run(
       "UPDATE operations SET status = 'released', updated_at = ? WHERE operation_id = ?",
@@ -372,6 +412,8 @@ export class DedupStore {
     const operationId = String(body.operation_id || "").trim();
     const requestHash = String(body.request_hash || "").trim();
     const discordNonce = body.discord_nonce != null ? String(body.discord_nonce) : null;
+    const leaseOwner = body.lease_owner != null ? String(body.lease_owner) : null;
+    const leaseVersion = body.lease_version != null ? Number(body.lease_version) : null;
     if (!operationId) return { ok: false, error: "invalid_request", status: 400 };
 
     const op = await this.first("SELECT * FROM operations WHERE operation_id = ?", operationId);
@@ -385,6 +427,9 @@ export class DedupStore {
     if (op.status !== "pending") {
       return { ok: false, error: "invalid_transition", status: 409, from: op.status };
     }
+
+    const fence = await this._checkLeaseFencing(op.channel_id, leaseOwner, leaseVersion, { requireActive: true });
+    if (!fence.ok) return fence;
 
     const t = nowMs();
     await this.run(
@@ -429,8 +474,6 @@ export class DedupStore {
       return { ok: true, idempotent: true, status: "uncertain", media_id: op.media_id };
     }
 
-    // Discord potwierdził wiadomość → published także z pending (begin-publish mógł zginąć w sieci)
-    // i z uncertain. Odrzucenie zostawiłoby operację bez fingerprintów perceptual.
     const canPublishFrom = op.status === "publishing" || op.status === "uncertain" || op.status === "pending";
     if (!(outcome === "published" ? canPublishFrom : op.status === "publishing")) {
       if (outcome === "hard_fail" && op.status === "pending") {
@@ -439,19 +482,10 @@ export class DedupStore {
       return { ok: false, error: "invalid_transition", status: 409, from: op.status, outcome };
     }
 
-    // Fencing: if lease fields provided, verify
     const ch = channelId || op.channel_id;
-    if (leaseOwner != null && leaseVersion != null && ch) {
-      const lease = await this.first("SELECT * FROM channel_leases WHERE channel_id = ?", ch);
-      if (
-        lease &&
-        (lease.lease_owner !== leaseOwner || Number(lease.lease_version) !== Number(leaseVersion))
-      ) {
-        // Stale owner: if Discord may have accepted, force uncertain instead of published
-        if (outcome === "published") {
-          return { ok: false, error: "stale_lease", status: 409 };
-        }
-      }
+    if (outcome === "published") {
+      const fence = await this._checkLeaseFencing(ch, leaseOwner, leaseVersion, { requireActive: false });
+      if (!fence.ok) return fence;
     }
 
     const t = nowMs();
@@ -476,31 +510,35 @@ export class DedupStore {
         t + 5 * 60 * 1000,
         operationId,
       );
-      // Keep claim keys held so others cannot republish
       return { ok: true, status: "uncertain", media_id: mediaId, operation_id: operationId };
     }
 
-    // published
     if (!messageId || !ch) {
       return { ok: false, error: "invalid_request", status: 400, hint: "discord_message_id and channel_id required" };
     }
 
     const stmts = [
-      this.db.prepare(
-        `UPDATE operations SET status = 'published', discord_message_id = ?, channel_id = ?, updated_at = ?
-         WHERE operation_id = ?`,
-      ).bind(messageId, ch, t, operationId),
-      this.db.prepare(
-        `INSERT INTO publications (channel_id, message_id, media_id, operation_id, published_at, source_label)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(channel_id, message_id) DO UPDATE SET
-           media_id = excluded.media_id,
-           operation_id = excluded.operation_id,
-           published_at = excluded.published_at`,
-      ).bind(ch, messageId, mediaId, operationId, t, sourceLabel),
-      this.db.prepare(
-        "UPDATE exact_fingerprints SET claim_operation_id = NULL, updated_at = ? WHERE claim_operation_id = ?",
-      ).bind(t, operationId),
+      this.db
+        .prepare(
+          `UPDATE operations SET status = 'published', discord_message_id = ?, channel_id = ?, updated_at = ?
+           WHERE operation_id = ?`,
+        )
+        .bind(messageId, ch, t, operationId),
+      this.db
+        .prepare(
+          `INSERT INTO publications (channel_id, message_id, media_id, operation_id, published_at, source_label)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(channel_id, message_id) DO UPDATE SET
+             media_id = excluded.media_id,
+             operation_id = excluded.operation_id,
+             published_at = excluded.published_at`,
+        )
+        .bind(ch, messageId, mediaId, operationId, t, sourceLabel),
+      this.db
+        .prepare(
+          "UPDATE exact_fingerprints SET claim_operation_id = NULL, updated_at = ? WHERE claim_operation_id = ?",
+        )
+        .bind(t, operationId),
       this.db.prepare("UPDATE media SET updated_at = ? WHERE media_id = ?").bind(t, mediaId),
     ];
 
@@ -510,10 +548,12 @@ export class DedupStore {
       const algo = String(p.algo || "dhash16-v1");
       if (!type || !value) continue;
       stmts.push(
-        this.db.prepare(
-          `INSERT INTO perceptual_fingerprints (media_id, type, value, algo, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-        ).bind(mediaId, type, value, algo, t, t),
+        this.db
+          .prepare(
+            `INSERT INTO perceptual_fingerprints (media_id, type, value, algo, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+          )
+          .bind(mediaId, type, value, algo, t, t),
       );
     }
     for (const f of frames) {
@@ -523,11 +563,13 @@ export class DedupStore {
       const ts = Number(f.timestamp_ms ?? idx * 1000);
       if (!hash || !Number.isFinite(idx)) continue;
       stmts.push(
-        this.db.prepare(
-          `INSERT INTO vhash_frame (media_id, frame_idx, hash, algo, timestamp_ms, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)
-           ON CONFLICT(media_id, algo, frame_idx) DO UPDATE SET hash = excluded.hash, timestamp_ms = excluded.timestamp_ms`,
-        ).bind(mediaId, idx, hash, algo, ts, t),
+        this.db
+          .prepare(
+            `INSERT INTO vhash_frame (media_id, frame_idx, hash, algo, timestamp_ms, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(media_id, algo, frame_idx) DO UPDATE SET hash = excluded.hash, timestamp_ms = excluded.timestamp_ms`,
+          )
+          .bind(mediaId, idx, hash, algo, ts, t),
       );
     }
 
@@ -536,50 +578,54 @@ export class DedupStore {
   }
 
   async rememberExact(body) {
-    /** Soft-skip path: store exact keys under media without active claim. */
+    /** Soft-skip path: dopisuje wyłącznie brakujące klucze exact (0 zapisów D1, gdy wszystkie już są). */
     const keys = normalizeExactKeys(body.exact_keys);
     if (!keys.length) return { ok: false, error: "invalid_request", status: 400 };
-    const t = nowMs();
-    let mediaId = body.media_id ? String(body.media_id) : null;
 
+    const existingMap = await this._fetchExactRows(keys);
     const mediaIds = new Set();
-    for (const k of keys) {
-      const row = await this.first(
-        "SELECT media_id FROM exact_fingerprints WHERE type = ? AND value = ?",
-        k.type,
-        k.value,
-      );
-      if (row) mediaIds.add(row.media_id);
+    for (const row of existingMap.values()) {
+      mediaIds.add(row.media_id);
     }
     if (mediaIds.size > 1) {
       return { ok: false, error: "identity_conflict", status: 409, media_ids: [...mediaIds] };
     }
-    if (mediaIds.size === 1) mediaId = [...mediaIds][0];
+
+    let mediaId = body.media_id ? String(body.media_id) : null;
+    if (mediaIds.size === 1) {
+      const existingMediaId = [...mediaIds][0];
+      if (mediaId && mediaId !== existingMediaId) {
+        return { ok: false, error: "identity_conflict", status: 409, media_ids: [mediaId, existingMediaId] };
+      }
+      mediaId = existingMediaId;
+    }
     if (!mediaId) mediaId = crypto.randomUUID();
 
-    const stmts = [];
-    const exists = await this.first("SELECT 1 AS x FROM media WHERE media_id = ?", mediaId);
-    if (!exists) {
-      stmts.push(
-        this.db.prepare("INSERT INTO media (media_id, created_at, updated_at) VALUES (?, ?, ?)").bind(
-          mediaId,
-          t,
-          t,
-        ),
-      );
+    const missing = keys.filter((k) => !existingMap.has(`${k.type}:${k.value}`));
+    if (!missing.length) {
+      return { ok: true, media_id: mediaId, inserted: 0 };
     }
-    for (const k of keys) {
+
+    const t = nowMs();
+    const stmts = [
+      this.db
+        .prepare("INSERT OR IGNORE INTO media (media_id, created_at, updated_at) VALUES (?, ?, ?)")
+        .bind(mediaId, t, t),
+    ];
+    for (const k of missing) {
       stmts.push(
-        this.db.prepare(
-          `INSERT INTO exact_fingerprints (
-            media_id, type, value, key_strength, algo, claim_operation_id, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
-          ON CONFLICT(type, value) DO UPDATE SET updated_at = excluded.updated_at`,
-        ).bind(mediaId, k.type, k.value, k.key_strength, k.algo, t, t),
+        this.db
+          .prepare(
+            `INSERT INTO exact_fingerprints (
+              media_id, type, value, key_strength, algo, claim_operation_id, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
+            ON CONFLICT(type, value) DO NOTHING`,
+          )
+          .bind(mediaId, k.type, k.value, k.key_strength, k.algo, t, t),
       );
     }
     await this.db.batch(stmts);
-    return { ok: true, media_id: mediaId };
+    return { ok: true, media_id: mediaId, inserted: missing.length };
   }
 
   async acquireLease(body) {
@@ -609,7 +655,6 @@ export class DedupStore {
     }
 
     if (row.lease_owner === owner) {
-      // renew
       await this.run(
         "UPDATE channel_leases SET lease_until = ? WHERE channel_id = ? AND lease_owner = ?",
         until,
@@ -637,7 +682,31 @@ export class DedupStore {
   }
 
   async renewLease(body) {
-    return this.acquireLease(body);
+    const channelId = String(body.channel_id || "").trim();
+    const owner = String(body.lease_owner || "").trim();
+    const ttlMs = Number(body.ttl_ms) > 0 ? Number(body.ttl_ms) : LEASE_DEFAULT_MS;
+    if (!channelId || !owner) return { ok: false, error: "invalid_request", status: 400 };
+
+    const t = nowMs();
+    const until = t + ttlMs;
+    const row = await this.first("SELECT * FROM channel_leases WHERE channel_id = ?", channelId);
+    if (!row || row.lease_owner !== owner || row.lease_until < t) {
+      return { ok: false, error: "stale_lease", status: 409 };
+    }
+    await this.run(
+      "UPDATE channel_leases SET lease_until = ? WHERE channel_id = ? AND lease_owner = ?",
+      until,
+      channelId,
+      owner,
+    );
+    return {
+      ok: true,
+      renewed: true,
+      channel_id: channelId,
+      lease_owner: owner,
+      lease_until: until,
+      lease_version: Number(row.lease_version),
+    };
   }
 
   async releaseLease(body) {
@@ -657,10 +726,12 @@ export class DedupStore {
   }
 
   async lookupExact(type, value) {
+    const norm = normalizeKeyObject(type, value);
+    if (!norm) return { ok: true, hit: false, row: null };
     const row = await this.first(
       "SELECT media_id, key_strength, claim_operation_id FROM exact_fingerprints WHERE type = ? AND value = ?",
-      type,
-      value,
+      norm.type,
+      norm.value,
     );
     return { ok: true, hit: !!row, row: row || null };
   }
@@ -670,7 +741,6 @@ export class DedupStore {
     const algo = String(body.algo || "dhash16-v1");
     const limit = Math.min(Number(body.limit) || 5000, 20000);
     if (body.after_id != null) {
-      // Kursor po rowid (fingerprint_id) — przyrostowo, bez gubienia wierszy o tym samym updated_at
       const rows = await this.all(
         `SELECT fingerprint_id AS rid, media_id, type, value, algo FROM perceptual_fingerprints
          WHERE fingerprint_id > ? AND type = ? AND algo = ?
@@ -742,7 +812,6 @@ export class DedupStore {
       d.processing_ms ?? null,
       t,
     );
-    // TTL prune occasionally
     if (Math.random() < 0.02) {
       await this.run("DELETE FROM decisions WHERE created_at < ?", t - DECISIONS_TTL_MS);
     }
@@ -758,7 +827,6 @@ export class DedupStore {
     let n = 0;
     for (const row of rows) {
       if (!this._isStaleHold(row)) continue;
-      // publishing/uncertain mogły trafić na Discorda → klucze zostają (blokują), tylko bez holda
       await this._releaseClaimKeys(row.operation_id, { deleteOwn: row.status === "pending" });
       await this.run(
         "UPDATE operations SET status = 'released', updated_at = ? WHERE operation_id = ?",
@@ -770,44 +838,117 @@ export class DedupStore {
     return { ok: true, expired: n };
   }
 
-  async migratePostedKeys(keys) {
-    const list = Array.isArray(keys) ? keys : [];
+  /**
+   * Migracja kluczy exact do D1.
+   * Przyjmuje tablicę kluczy (legacy) albo obiekt { keys?: string[], groups?: string[][] }.
+   * Grupa (np. z jednej wiadomości Discorda) dostaje wspólny media_id (lub istniejący media_id,
+   * jeśli jeden z kluczy już jest w bazie). Już istniejące klucze nie generują żadnych zapisów
+   * ani osieroconych wierszy w tabeli `media`.
+   */
+  async migratePostedKeys(input) {
+    const rawGroups = [];
+    if (Array.isArray(input)) {
+      for (const k of input) rawGroups.push([k]);
+    } else if (input && typeof input === "object") {
+      if (Array.isArray(input.groups)) {
+        for (const g of input.groups) {
+          if (Array.isArray(g) && g.length) rawGroups.push(g);
+        }
+      }
+      const flat = Array.isArray(input.keys) ? input.keys : Array.isArray(input.posted) ? input.posted : [];
+      for (const k of flat) rawGroups.push([k]);
+    }
+
+    const parsedGroups = [];
+    const uniqueKeysMap = new Map();
+    for (const rawGroup of rawGroups) {
+      const group = [];
+      const seenInGroup = new Set();
+      for (const raw of rawGroup) {
+        const parsed = parseRawExactKey(raw);
+        if (!parsed) continue;
+        const id = `${parsed.type}:${parsed.value}`;
+        if (seenInGroup.has(id)) continue;
+        seenInGroup.add(id);
+        group.push(parsed);
+        if (!uniqueKeysMap.has(id)) uniqueKeysMap.set(id, parsed);
+      }
+      if (group.length) parsedGroups.push(group);
+    }
+
+    if (!parsedGroups.length) {
+      return { ok: true, attempted: 0, inserted: 0, conflicts: 0 };
+    }
+
+    const existingMap = await this._fetchExactRows([...uniqueKeysMap.values()]);
+    const knownMediaByKey = new Map();
+    for (const [id, row] of existingMap.entries()) {
+      knownMediaByKey.set(id, row.media_id);
+    }
+
     const t = nowMs();
+    let attempted = 0;
     let inserted = 0;
+    let conflicts = 0;
     const batch = [];
     const flush = async () => {
       if (!batch.length) return;
       await this.db.batch(batch.splice(0, batch.length));
     };
 
-    for (const raw of list) {
-      if (typeof raw !== "string" || !raw.includes(":")) continue;
-      const idx = raw.indexOf(":");
-      const type = raw.slice(0, idx);
-      const value = raw.slice(idx + 1);
-      if (!type || !value) continue;
-      if (!["sha256", "url", "redgifs"].includes(type)) continue;
+    for (const group of parsedGroups) {
+      attempted += group.length;
+      const existingMediaIds = new Set();
+      const missing = [];
+      for (const k of group) {
+        const id = `${k.type}:${k.value}`;
+        const existingMedia = knownMediaByKey.get(id);
+        if (existingMedia) {
+          existingMediaIds.add(existingMedia);
+        } else {
+          missing.push(k);
+        }
+      }
 
-      const mediaId = crypto.randomUUID();
-      batch.push(
-        this.db.prepare("INSERT OR IGNORE INTO media (media_id, created_at, updated_at) VALUES (?, ?, ?)").bind(
-          mediaId,
-          t,
-          t,
-        ),
-      );
-      batch.push(
-        this.db.prepare(
-          `INSERT OR IGNORE INTO exact_fingerprints (
-            media_id, type, value, key_strength, algo, claim_operation_id, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, '', NULL, ?, ?)`,
-        ).bind(mediaId, type, value, type === "url" ? "weak" : "strong", t, t),
-      );
-      inserted += 1;
+      if (!missing.length) continue;
+      if (existingMediaIds.size > 1) {
+        // Nie łącz automatycznie sprzecznych media_id (zgodnie z pkt 4.3 planu)
+        conflicts += 1;
+        continue;
+      }
+
+      let mediaId;
+      if (existingMediaIds.size === 1) {
+        mediaId = [...existingMediaIds][0];
+      } else {
+        mediaId = crypto.randomUUID();
+        batch.push(
+          this.db
+            .prepare("INSERT OR IGNORE INTO media (media_id, created_at, updated_at) VALUES (?, ?, ?)")
+            .bind(mediaId, t, t),
+        );
+      }
+
+      for (const k of missing) {
+        const id = `${k.type}:${k.value}`;
+        knownMediaByKey.set(id, mediaId);
+        batch.push(
+          this.db
+            .prepare(
+              `INSERT INTO exact_fingerprints (
+                media_id, type, value, key_strength, algo, claim_operation_id, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, '', NULL, ?, ?)
+              ON CONFLICT(type, value) DO NOTHING`,
+            )
+            .bind(mediaId, k.type, k.value, k.key_strength, t, t),
+        );
+        inserted += 1;
+      }
+
       if (batch.length >= 40) await flush();
     }
     await flush();
-    return { ok: true, attempted: inserted };
+    return { ok: true, attempted, inserted, conflicts };
   }
 
   async reconcileMarkPublished(body) {
@@ -862,7 +1003,7 @@ export async function handleDedupApi(request, env, store) {
     "POST /v1/fp/decision": () => dedup.recordDecision(body),
     "POST /v1/fp/perceptual/list": () => dedup.listPerceptual(body),
     "POST /v1/fp/vhash/list": () => dedup.listVhashFrames(body),
-    "POST /v1/fp/migrate-posted": () => dedup.migratePostedKeys(body.keys || body.posted || []),
+    "POST /v1/fp/migrate-posted": () => dedup.migratePostedKeys(body),
     "POST /v1/fp/reconcile/published": () => dedup.reconcileMarkPublished(body),
   };
 
@@ -882,11 +1023,4 @@ export async function handleDedupApi(request, env, store) {
   const status = result.status && Number.isFinite(result.status) ? result.status : result.ok === false ? 400 : 200;
   const { status: _s, ...rest } = result;
   return json(rest, result.ok === false && status >= 400 ? status : 200);
-}
-
-function json(data, status = 200) {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
 }

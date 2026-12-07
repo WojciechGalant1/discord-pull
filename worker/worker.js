@@ -5,6 +5,7 @@
 
 import { Store } from "./store.js";
 import { handleDedupApi } from "./dedup.js";
+import { isD1QuotaError, json } from "./shared.js";
 
 const EPHEMERAL = 64;
 const DEFAULT_INTERVAL_MINUTES = 10;
@@ -131,19 +132,12 @@ async function handleState(request, env) {
   } catch (err) {
     const msg = String(err?.message || err).slice(0, 300);
     console.error("handleState error:", msg);
-    const quota = /daily row write limit|free tier|exceeded D1/i.test(msg);
+    const quota = isD1QuotaError(err);
     return json(
       { error: quota ? "d1_quota" : "state_failed", message: msg },
       quota ? 503 : 500,
     );
   }
-}
-
-function json(data, status = 200) {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
 }
 
 // ---------- Discord ----------

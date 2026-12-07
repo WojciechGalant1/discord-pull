@@ -13,7 +13,7 @@ Działa **bez własnego VPS**: Cloudflare Worker (cron + komendy) uruchamia GitH
 - [Limity minut GitHub Actions](#limity-minut-github-actions)
 - [Instalacja](#instalacja)
 - [Komendy](#komendy)
-- [Ustawienia w `bot.py`](#ustawienia-w-botpy)
+- [Ustawienia w `config.py`](#ustawienia-w-configpy)
 - [API `/state`](#api-state)
 - [Deduplikacja](#deduplikacja)
 - [Narzędzia](#narzędzia)
@@ -107,7 +107,7 @@ Przy **prywatnym** repozytorium masz **2000 darmowych minut / miesiąc**. Jedno 
    - Attach Files
 4. Wybierz serwer i zatwierdź.
 5. Na kanałach z treściami 18+ włącz **Kanał z ograniczeniem wiekowym**.
-6. (Opcjonalnie) oznaczanie roli w postach: ustaw `ROLE_ID` w [`bot.py`](#ustawienia-w-botpy). ID roli: włącz **Tryb dewelopera** w Discordzie → PPM na roli → **Kopiuj ID**. Przy roli włącz wzmianki albo daj botowi uprawnienie do wzmiankowania ról.
+6. (Opcjonalnie) oznaczanie roli w postach: ustaw `ROLE_ID` w [`config.py`](#ustawienia-w-configpy). ID roli: włącz **Tryb dewelopera** w Discordzie → PPM na roli → **Kopiuj ID**. Przy roli włącz wzmianki albo daj botowi uprawnienie do wzmiankowania ról.
 
 ### 3. Token GitHuba dla Workera
 
@@ -192,7 +192,7 @@ Odpowiedzi są ephemeral (widzi je tylko osoba, która wpisała komendę). Upraw
 | `/list` | Lista źródeł i kanałów. | Wszyscy |
 | `/when [channel:#kanał]` | Szacowany czas **dla każdego źródła** na kanale. | Wszyscy |
 
-## Ustawienia w `bot.py`
+## Ustawienia w `config.py`
 
 | Stała | Znaczenie |
 |---|---|
@@ -234,14 +234,13 @@ Obok JSON `meta.posted` jest indeks tabel (`media`, `exact_fingerprints`, `opera
 
 | `DEDUP_BACKEND` | Zachowanie |
 |---|---|
-| `json` (domyślnie) | Jak wcześniej — tylko `posted` |
-| `shadow` | Decyzje D1 logowane; wysyłka wg JSON |
-| `d1` | Claim/exact z D1 blokuje publikację |
+| `json` (domyślnie) | Lokalna historia / `meta.posted` |
+| `d1` | Claim/exact + channel lease + indeks perceptual z D1 blokują publikację |
 
 W `.dev.vars` (lokalnie, gitignored):
 
 ```
-DEDUP_BACKEND=shadow
+DEDUP_BACKEND=d1
 STATE_API_URL=https://…
 STATE_SECRET=…
 DISCORD_TOKEN=…   # opcjonalnie; cleanup czyta też ../dcInfo/main.py
@@ -261,7 +260,7 @@ python cleanup_channels.py --audit --audit-out audit_pairs.csv
 ```
 
 Nie musisz ustawiać `$env:DEDUP_BACKEND` w PowerShell, jeśli jest w `.dev.vars`.  
-Actions: repo **Variables** → `DEDUP_BACKEND` = `shadow` albo `d1`.
+Actions: repo **Variables** → `DEDUP_BACKEND` = `d1`.
 
 ## Narzędzia
 

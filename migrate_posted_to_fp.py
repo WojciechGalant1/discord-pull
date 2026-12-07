@@ -8,25 +8,25 @@ Użycie:
 
 from __future__ import annotations
 
-import os
 import sys
 
-from bot import load_dev_vars, fetch_remote_state, use_remote_state
+from config import load_dev_vars
 from dedup_client import DedupClient
-
-load_dev_vars()
+from media_dedup import exact_media_keys
+from state_store import StateStore
 
 
 def main() -> int:
-    if not use_remote_state():
+    load_dev_vars()
+    state = StateStore.from_env()
+    if not state.is_remote:
         print("Brak STATE_API_URL / STATE_SECRET", file=sys.stderr)
         return 1
-    state = fetch_remote_state(force=True)
-    posted = state.get("posted") or []
-    exact = [k for k in posted if isinstance(k, str) and k.startswith(("sha256:", "url:", "redgifs:"))]
+    remote = state.fetch_remote(force=True)
+    posted = remote.get("posted") or []
+    exact = exact_media_keys(posted)
     print(f"posted={len(posted)} exact_to_migrate={len(exact)}")
-    client = DedupClient(os.environ["STATE_API_URL"].rstrip("/"), os.environ["STATE_SECRET"].strip())
-    # chunk to avoid huge payloads
+    client = DedupClient(state.api_url, state.secret)
     chunk = 500
     total = 0
     for i in range(0, len(exact), chunk):
