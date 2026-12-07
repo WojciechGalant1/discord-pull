@@ -276,6 +276,32 @@ class StateStore:
             owner = read_json(ROTATION_FILE, {}).get("repository")
         return bool(owner) and owner != self.repository
 
+    def _pending_cache_path(self) -> str:
+        cache_dir = os.environ.get("DEDUP_CACHE_DIR") or ".dedup_cache"
+        return os.path.join(cache_dir, "pending_posted.json")
+
+    def _load_cached_pending(self) -> list[str]:
+        path = self._pending_cache_path()
+        if not os.path.isfile(path):
+            return []
+        try:
+            data = read_json(path, [])
+            return [k for k in data if isinstance(k, str) and k] if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    def _save_cached_pending(self, delta: list[str]) -> None:
+        path = self._pending_cache_path()
+        try:
+            if not delta:
+                if os.path.isfile(path):
+                    os.unlink(path)
+                return
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            write_json_atomic(path, delta)
+        except Exception as exc:
+            print(f"Ostrzeżenie: nie zapisano bufora pending_posted: {exc}")
+
     def load_posted_history(self, *, fresh: bool = False) -> PostedHistory:
         if fresh:
             return PostedHistory((), mark_as_flushed=True)
@@ -285,7 +311,13 @@ class StateStore:
             raw = read_json(STATE_FILE, [])
         if not isinstance(raw, list):
             raise RuntimeError(f"Historia posted musi być listą (jest {type(raw).__name__})")
-        return PostedHistory(raw, mark_as_flushed=True)
+        history = PostedHistory(raw, mark_as_flushed=True)
+        if self.is_remote:
+            cached_pending = self._load_cached_pending()
+            if cached_pending:
+                history.mark(cached_pending)
+                print(f"Wczytano {len(history.pending_delta())} zbuforowanych kluczy z cache po limicie D1")
+        return history
 
     def load_rotation_index(self) -> int:
         if self.is_remote:
@@ -346,8 +378,12 @@ class StateStore:
                 rotation=self.rotation_payload(index) if index is not None else None,
                 schedule=schedule,
             )
-            if saved and delta:
-                history.mark_flushed(delta)
+            if saved:
+                if delta:
+                    history.mark_flushed(delta)
+                self._save_cached_pending([])
+            elif delta:
+                self._save_cached_pending(delta)
             return
 
         trimmed = trim_posted_history(history.items)

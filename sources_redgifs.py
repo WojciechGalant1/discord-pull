@@ -151,6 +151,8 @@ class RedGifsClient:
     ) -> bool:
         header = message_header(publisher.role_id)
         for gif in candidates[:REDGIFS_CANDIDATE_TRIES]:
+            if publisher.quota_exhausted:
+                return False
             if publisher.send_redgifs(
                 channel_id, gif["id"], header, self.resolve_mp4, gif.get("urls")
             ):
@@ -175,6 +177,8 @@ class RedGifsClient:
                     candidates.append(gif)
 
         if candidates and self._try_send_candidates(niche, channel_id, candidates, publisher):
+            return
+        if publisher.quota_exhausted:
             return
 
         print(f'Brak udanej wysyłki z "hot" w niszy {niche} — fallback order=top (szerszy katalog)')

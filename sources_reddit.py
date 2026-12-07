@@ -285,6 +285,8 @@ def send_reddit_posts(
     sent = 0
     history = publisher.history
     for post in posts:
+        if publisher.quota_exhausted:
+            break
         if is_posted(post, history):
             continue
         result = send_post(channel_id, post, publisher, redgifs, label=label)
@@ -316,6 +318,8 @@ def process_subreddit(
             channel_id, list(reversed(media_top_day)), publisher, redgifs, label, "post z TOP dnia"
         ):
             return
+    if publisher.quota_exhausted:
+        return
 
     time.sleep(1)
     unseen_old = fetch_older_posts(sub_name, publisher.history)
@@ -352,6 +356,8 @@ def process_user(
         p for p in posts if (p.get("created_utc") or 0) >= cutoff and is_valid_media_post(p)
     ][:TOP_DAY_LIMIT]
     if send_reddit_posts(channel_id, list(reversed(fresh)), publisher, redgifs, label, "nowy post"):
+        return
+    if publisher.quota_exhausted:
         return
 
     history = publisher.history

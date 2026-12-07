@@ -121,18 +121,44 @@ export class Store {
     }
     if (cur.length) chunks.push(cur);
 
-    const prev = await this.getMeta("posted_meta", { chunks: 0 });
-    const prevChunks = prev && typeof prev === "object" ? Number(prev.chunks) || 0 : 0;
+    // Pobierz surowe chunki jednym SELECT-em i zapisz wyłącznie zmienione wiersze (oszczędza limit zapisów D1)
+    const existingRows = await this.all(
+      "SELECT key, value FROM meta WHERE key = 'posted' OR key LIKE 'posted_%'",
+    );
+    const rawByKey = new Map(existingRows.map((r) => [r.key, r.value]));
+    let prevChunks = 0;
+    if (rawByKey.has("posted_meta")) {
+      try {
+        prevChunks = Number(JSON.parse(rawByKey.get("posted_meta"))?.chunks) || 0;
+      } catch {
+        prevChunks = 0;
+      }
+    }
 
     for (let i = 0; i < chunks.length; i += 1) {
-      await this.setMeta(`posted_${i}`, chunks[i]);
+      const key = `posted_${i}`;
+      const encoded = JSON.stringify(chunks[i]);
+      if (rawByKey.get(key) !== encoded) {
+        await this.run(
+          "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+          key,
+          encoded,
+        );
+      }
     }
     for (let i = chunks.length; i < prevChunks; i += 1) {
       await this.deleteMeta(`posted_${i}`);
     }
-    await this.setMeta("posted_meta", { chunks: chunks.length, count: items.length });
-    // Usuń monolityczny klucz (po seedzie mógł przekroczyć limit D1)
-    await this.deleteMeta("posted");
+    const metaEncoded = JSON.stringify({ chunks: chunks.length, count: items.length });
+    if (rawByKey.get("posted_meta") !== metaEncoded) {
+      await this.run(
+        "INSERT INTO meta (key, value) VALUES ('posted_meta', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        metaEncoded,
+      );
+    }
+    if (rawByKey.has("posted")) {
+      await this.deleteMeta("posted");
+    }
     return items;
   }
 
@@ -275,13 +301,17 @@ export class Store {
         ? payload.posted
         : null;
     let postedCount = null;
-    if (additions) {
+    if (additions && additions.length) {
       const existing = await this.getPosted();
-      const merged = await this.setPosted([
-        ...(Array.isArray(existing) ? existing : []),
-        ...additions,
-      ]);
-      postedCount = merged.length;
+      const existingList = Array.isArray(existing) ? existing : [];
+      const existingSet = new Set(existingList);
+      const hasNew = additions.some((k) => typeof k === "string" && k && !existingSet.has(k));
+      if (hasNew) {
+        const merged = await this.setPosted([...existingList, ...additions]);
+        postedCount = merged.length;
+      } else {
+        postedCount = existingList.length;
+      }
     }
     if (payload.rotation && typeof payload.rotation === "object") {
       await this.setMeta("rotation", payload.rotation);

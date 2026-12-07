@@ -951,26 +951,289 @@ export class DedupStore {
     return { ok: true, attempted, inserted, conflicts };
   }
 
-  async reconcileMarkPublished(body) {
-    const operationId = String(body.operation_id || "").trim();
-    const messageId = String(body.discord_message_id || "").trim();
-    const channelId = String(body.channel_id || "").trim();
-    if (!operationId || !messageId || !channelId) {
+  async getSeedCursor(channelId) {
+    const ch = String(channelId || "").trim();
+    if (!ch) return { ok: false, error: "invalid_request", status: 400 };
+    const [cursorRow, pubRow] = await Promise.all([
+      this.first("SELECT before_message_id, updated_at FROM seed_cursors WHERE channel_id = ?", ch),
+      this.first(
+        `SELECT message_id FROM publications WHERE channel_id = ?
+         ORDER BY LENGTH(message_id) DESC, message_id DESC LIMIT 1`,
+        ch,
+      ),
+    ]);
+    return {
+      ok: true,
+      channel_id: ch,
+      before_message_id: cursorRow ? cursorRow.before_message_id : null,
+      updated_at: cursorRow ? cursorRow.updated_at : null,
+      latest_message_id: pubRow ? pubRow.message_id : null,
+    };
+  }
+
+  async setSeedCursor(body) {
+    const ch = String(body.channel_id || "").trim();
+    if (!ch) return { ok: false, error: "invalid_request", status: 400 };
+    if (body.reset || body.before_message_id == null) {
+      await this.run("DELETE FROM seed_cursors WHERE channel_id = ?", ch);
+      return { ok: true, channel_id: ch, before_message_id: null };
+    }
+    const beforeId = String(body.before_message_id).trim();
+    const t = nowMs();
+    await this.run(
+      `INSERT INTO seed_cursors (channel_id, before_message_id, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(channel_id) DO UPDATE SET
+         before_message_id = excluded.before_message_id,
+         updated_at = excluded.updated_at`,
+      ch,
+      beforeId,
+      t,
+    );
+    return { ok: true, channel_id: ch, before_message_id: beforeId };
+  }
+
+  /**
+   * Pełne seedowanie historii z Discorda (publications + exact + perceptual + vhash_frame).
+   * Dla elementów z canonical=false zapisywane są wyłącznie klucze exact (ochrona przed dryfem A≈B≈C).
+   * Idempotentne: ponowne uruchomienie na tych samych wiadomościach nie dubluje wierszy w D1.
+   */
+  async seedMessages(body) {
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    if (!messages.length) {
+      return { ok: true, messages: 0, exact_inserted: 0, perc_attempted: 0, conflicts: 0 };
+    }
+
+    const uniqueExactMap = new Map();
+    const normalizedMsgs = [];
+    for (const rawMsg of messages) {
+      if (!rawMsg || typeof rawMsg !== "object") continue;
+      const channelId = String(rawMsg.channel_id || "").trim();
+      const messageId = String(rawMsg.message_id || "").trim();
+      const publishedAt = Number(rawMsg.published_at) || nowMs();
+      const seedStatus = ["complete", "partial", "unavailable"].includes(rawMsg.seed_status)
+        ? rawMsg.seed_status
+        : "complete";
+      const sourceLabel = String(rawMsg.source_label || "discord-seed");
+      const mediaItems = [];
+
+      for (const item of rawMsg.media_items || []) {
+        if (!item || typeof item !== "object") continue;
+        const exactKeys = normalizeExactKeys(item.exact_keys);
+        for (const k of exactKeys) {
+          const id = `${k.type}:${k.value}`;
+          if (!uniqueExactMap.has(id)) uniqueExactMap.set(id, k);
+        }
+        mediaItems.push({
+          exactKeys,
+          canonical: Boolean(item.canonical),
+          perceptual: Array.isArray(item.perceptual) ? item.perceptual : [],
+          vhashFrames: Array.isArray(item.vhash_frames) ? item.vhash_frames : [],
+        });
+      }
+
+      normalizedMsgs.push({
+        channelId,
+        messageId,
+        publishedAt,
+        seedStatus,
+        sourceLabel,
+        mediaItems,
+      });
+    }
+
+    const existingMap = await this._fetchExactRows([...uniqueExactMap.values()]);
+    const knownMediaByKey = new Map();
+    for (const [id, row] of existingMap.entries()) {
+      knownMediaByKey.set(id, row.media_id);
+    }
+
+    const t = nowMs();
+    let exactInserted = 0;
+    let percAttempted = 0;
+    let conflicts = 0;
+    const batch = [];
+    const flush = async () => {
+      if (!batch.length) return;
+      await this.db.batch(batch.splice(0, batch.length));
+    };
+
+    for (const msg of normalizedMsgs) {
+      let primaryMediaId = null;
+
+      for (const item of msg.mediaItems) {
+        const existingMediaIds = new Set();
+        const missingExact = [];
+        for (const k of item.exactKeys) {
+          const id = `${k.type}:${k.value}`;
+          const existingMedia = knownMediaByKey.get(id);
+          if (existingMedia) {
+            existingMediaIds.add(existingMedia);
+          } else {
+            missingExact.push(k);
+          }
+        }
+
+        if (existingMediaIds.size > 1) {
+          conflicts += 1;
+          continue;
+        }
+
+        let mediaId = null;
+        if (existingMediaIds.size === 1) {
+          mediaId = [...existingMediaIds][0];
+        } else if (item.exactKeys.length || (item.canonical && (item.perceptual.length || item.vhashFrames.length))) {
+          mediaId = crypto.randomUUID();
+          batch.push(
+            this.db
+              .prepare("INSERT OR IGNORE INTO media (media_id, created_at, updated_at) VALUES (?, ?, ?)")
+              .bind(mediaId, msg.publishedAt, t),
+          );
+        }
+        if (!mediaId) continue;
+        if (!primaryMediaId) primaryMediaId = mediaId;
+
+        for (const k of missingExact) {
+          knownMediaByKey.set(`${k.type}:${k.value}`, mediaId);
+          batch.push(
+            this.db
+              .prepare(
+                `INSERT INTO exact_fingerprints (
+                  media_id, type, value, key_strength, algo, claim_operation_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
+                ON CONFLICT(type, value) DO NOTHING`,
+              )
+              .bind(mediaId, k.type, k.value, k.key_strength, k.algo, msg.publishedAt, t),
+          );
+          exactInserted += 1;
+        }
+
+        if (item.canonical) {
+          for (const p of item.perceptual) {
+            const type = String(p.type || "");
+            const value = String(p.value || "");
+            const algo = String(p.algo || "dhash16-v1");
+            if (!type || !value) continue;
+            batch.push(
+              this.db
+                .prepare(
+                  `INSERT INTO perceptual_fingerprints (media_id, type, value, algo, created_at, updated_at)
+                   SELECT ?, ?, ?, ?, ?, ?
+                   WHERE NOT EXISTS (
+                     SELECT 1 FROM perceptual_fingerprints
+                     WHERE media_id = ? AND type = ? AND algo = ? AND value = ?
+                   )`,
+                )
+                .bind(mediaId, type, value, algo, msg.publishedAt, t, mediaId, type, algo, value),
+            );
+            percAttempted += 1;
+          }
+
+          for (const f of item.vhashFrames) {
+            const idx = Number(f.frame_idx);
+            const hash = String(f.hash || "");
+            const algo = String(f.algo || "vhash-frames-v1");
+            const ts = Number(f.timestamp_ms ?? idx * 1000);
+            if (!hash || !Number.isFinite(idx)) continue;
+            batch.push(
+              this.db
+                .prepare(
+                  `INSERT INTO vhash_frame (media_id, frame_idx, hash, algo, timestamp_ms, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(media_id, algo, frame_idx) DO NOTHING`,
+                )
+                .bind(mediaId, idx, hash, algo, ts, msg.publishedAt),
+            );
+            percAttempted += 1;
+          }
+        }
+
+        if (batch.length >= 35) await flush();
+      }
+
+      if (msg.channelId && msg.messageId) {
+        batch.push(
+          this.db
+            .prepare(
+              `INSERT INTO publications (
+                channel_id, message_id, media_id, published_at, source_label, seed_status, seeded_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(channel_id, message_id) DO NOTHING`,
+            )
+            .bind(
+              msg.channelId,
+              msg.messageId,
+              primaryMediaId,
+              msg.publishedAt,
+              msg.sourceLabel,
+              msg.seedStatus,
+              t,
+            ),
+        );
+      }
+      if (batch.length >= 35) await flush();
+    }
+
+    await flush();
+    return {
+      ok: true,
+      messages: normalizedMsgs.length,
+      exact_inserted: exactInserted,
+      perc_attempted: percAttempted,
+      conflicts,
+    };
+  }
+
+  async _reconcileSingle(item) {
+    const operationId = String(item.operation_id || "").trim();
+    const discordNonce = String(item.discord_nonce || "").trim();
+    const messageId = String(item.discord_message_id || "").trim();
+    const channelId = String(item.channel_id || "").trim();
+    if ((!operationId && !discordNonce) || !messageId || !channelId) {
       return { ok: false, error: "invalid_request", status: 400 };
     }
-    const op = await this.first("SELECT * FROM operations WHERE operation_id = ?", operationId);
+    const op = operationId
+      ? await this.first("SELECT * FROM operations WHERE operation_id = ?", operationId)
+      : await this.first(
+          "SELECT * FROM operations WHERE discord_nonce = ? AND channel_id = ?",
+          discordNonce,
+          channelId,
+        );
     if (!op) return { ok: false, error: "not_found", status: 404 };
+    if (op.status === "published") {
+      return { ok: true, idempotent: true, status: "published", operation_id: op.operation_id };
+    }
     if (op.status !== "uncertain" && op.status !== "publishing") {
       return { ok: false, error: "invalid_transition", status: 409, from: op.status };
     }
     return this.finalizePublish({
-      operation_id: operationId,
+      operation_id: op.operation_id,
       request_hash: op.request_hash,
       outcome: "published",
       discord_message_id: messageId,
       channel_id: channelId,
-      source_label: body.source_label || "",
+      source_label: item.source_label || "",
+      perceptual: item.perceptual,
+      vhash_frames: item.vhash_frames,
     });
+  }
+
+  async reconcileMarkPublished(body) {
+    if (Array.isArray(body.items)) {
+      let reconciled = 0;
+      let alreadyPublished = 0;
+      for (const item of body.items) {
+        if (!item || typeof item !== "object") continue;
+        const res = await this._reconcileSingle(item);
+        if (res.ok && res.idempotent) {
+          alreadyPublished += 1;
+        } else if (res.ok) {
+          reconciled += 1;
+        }
+      }
+      return { ok: true, checked: body.items.length, reconciled, already_published: alreadyPublished };
+    }
+    return this._reconcileSingle(body);
   }
 }
 
@@ -979,48 +1242,68 @@ export async function handleDedupApi(request, env, store) {
   const path = url.pathname.replace(/\/+$/, "");
   const dedup = new DedupStore(store.db);
 
-  if (request.method === "POST" && path === "/v1/fp/expire") {
-    return json(await dedup.expirePendingClaims());
-  }
-
-  let body = {};
-  if (request.method !== "GET") {
-    body = await request.json().catch(() => null);
-    if (!body || typeof body !== "object") {
-      return json({ ok: false, error: "invalid json" }, 400);
+  try {
+    if (request.method === "POST" && path === "/v1/fp/expire") {
+      return json(await dedup.expirePendingClaims());
     }
-  }
 
-  const map = {
-    "POST /v1/fp/claim": () => dedup.claim(body),
-    "POST /v1/fp/release": () => dedup.release(body),
-    "POST /v1/fp/begin-publish": () => dedup.beginPublish(body),
-    "POST /v1/fp/finalize": () => dedup.finalizePublish(body),
-    "POST /v1/fp/remember-exact": () => dedup.rememberExact(body),
-    "POST /v1/fp/lease/acquire": () => dedup.acquireLease(body),
-    "POST /v1/fp/lease/renew": () => dedup.renewLease(body),
-    "POST /v1/fp/lease/release": () => dedup.releaseLease(body),
-    "POST /v1/fp/decision": () => dedup.recordDecision(body),
-    "POST /v1/fp/perceptual/list": () => dedup.listPerceptual(body),
-    "POST /v1/fp/vhash/list": () => dedup.listVhashFrames(body),
-    "POST /v1/fp/migrate-posted": () => dedup.migratePostedKeys(body),
-    "POST /v1/fp/reconcile/published": () => dedup.reconcileMarkPublished(body),
-  };
+    let body = {};
+    if (request.method !== "GET") {
+      body = await request.json().catch(() => null);
+      if (!body || typeof body !== "object") {
+        return json({ ok: false, error: "invalid json" }, 400);
+      }
+    }
 
-  if (request.method === "GET" && path.startsWith("/v1/fp/exact")) {
-    const type = url.searchParams.get("type") || "";
-    const value = url.searchParams.get("value") || "";
-    const result = await dedup.lookupExact(type, value);
-    return json(result);
-  }
+    const map = {
+      "POST /v1/fp/claim": () => dedup.claim(body),
+      "POST /v1/fp/release": () => dedup.release(body),
+      "POST /v1/fp/begin-publish": () => dedup.beginPublish(body),
+      "POST /v1/fp/finalize": () => dedup.finalizePublish(body),
+      "POST /v1/fp/remember-exact": () => dedup.rememberExact(body),
+      "POST /v1/fp/lease/acquire": () => dedup.acquireLease(body),
+      "POST /v1/fp/lease/renew": () => dedup.renewLease(body),
+      "POST /v1/fp/lease/release": () => dedup.releaseLease(body),
+      "POST /v1/fp/decision": () => dedup.recordDecision(body),
+      "POST /v1/fp/perceptual/list": () => dedup.listPerceptual(body),
+      "POST /v1/fp/vhash/list": () => dedup.listVhashFrames(body),
+      "POST /v1/fp/migrate-posted": () => dedup.migratePostedKeys(body),
+      "POST /v1/fp/seed": () => dedup.seedMessages(body),
+      "POST /v1/fp/seed/cursor": () => dedup.setSeedCursor(body),
+      "POST /v1/fp/reconcile/published": () => dedup.reconcileMarkPublished(body),
+    };
 
-  const key = `${request.method} ${path}`;
-  const handler = map[key];
-  if (!handler) {
-    return json({ ok: false, error: "not_found", path }, 404);
+    if (request.method === "GET" && path === "/v1/fp/seed/cursor") {
+      const ch = url.searchParams.get("channel_id") || "";
+      const result = await dedup.getSeedCursor(ch);
+      const { status: _s, ...rest } = result;
+      return json(rest, result.ok === false ? result.status || 400 : 200);
+    }
+
+    if (request.method === "GET" && path.startsWith("/v1/fp/exact")) {
+      const type = url.searchParams.get("type") || "";
+      const value = url.searchParams.get("value") || "";
+      const result = await dedup.lookupExact(type, value);
+      return json(result);
+    }
+
+    const key = `${request.method} ${path}`;
+    const handler = map[key];
+    if (!handler) {
+      return json({ ok: false, error: "not_found", path }, 404);
+    }
+    const result = await handler();
+    const status =
+      result.status && Number.isFinite(result.status) ? result.status : result.ok === false ? 400 : 200;
+    const { status: _s, ...rest } = result;
+    return json(rest, result.ok === false && status >= 400 ? status : 200);
+  } catch (err) {
+    const reason = String(err?.message || err).slice(0, 260);
+    console.error("handleDedupApi error:", path, reason);
+    const quota = isD1QuotaError(err);
+    return json(
+      { ok: false, error: quota ? "d1_quota" : "dedup_failed", reason },
+      quota ? 503 : 500,
+    );
   }
-  const result = await handler();
-  const status = result.status && Number.isFinite(result.status) ? result.status : result.ok === false ? 400 : 200;
-  const { status: _s, ...rest } = result;
-  return json(rest, result.ok === false && status >= 400 ? status : 200);
 }

@@ -254,8 +254,15 @@ npx wrangler deploy
 # 2) Migracja exact keys z JSON (+ DEDUP_BACKEND z .dev.vars)
 python migrate_posted_to_fp.py
 
-# 3) Seed z Discorda (fingerprinty + opcjonalnie D1)
+# 3) Seed z Discorda do D1 (publications + exact + perceptual + vhash_frame + reconcile op:<nonce>)
 python cleanup_channels.py --seed-posted --dups-only
+# Głębsza historia na raty (zapisuje kursor w D1 seed_cursors):
+python cleanup_channels.py --seed-posted --backfill --dups-only --max 400
+# Szybki przebieg przyrostowy (tylko nowe posty od ostatniej publikacji w D1):
+python cleanup_channels.py --seed-posted --incremental --dups-only
+# Bezpieczne usuwanie wyłącznie duplikatów 1:1 (zero ryzyka dla unikalnych treści):
+python cleanup_channels.py --apply --exact-only --seed-posted
+# Raport CSV par podobnych z linkami do wiadomości Discorda:
 python cleanup_channels.py --audit --audit-out audit_pairs.csv
 ```
 

@@ -282,6 +282,106 @@ async function runTests() {
     assert.equal(claimAfter.error, "exact_exists");
   }
 
+  // 8. seedMessages + seed_cursors + reconcile po discord_nonce
+  {
+    const { d1, store } = makeStore();
+    const seedPayload = {
+      messages: [
+        {
+          channel_id: "ch-seed",
+          message_id: "1000000000000000099",
+          published_at: 1700000000000,
+          seed_status: "complete",
+          media_items: [
+            {
+              exact_keys: [{ type: "sha256", value: "canon-sha" }],
+              canonical: true,
+              perceptual: [{ type: "dhash", value: "f".repeat(64), algo: "dhash16-v1" }],
+              vhash_frames: [{ frame_idx: 0, hash: "a".repeat(64), timestamp_ms: 1200, algo: "vhash-frames-v1" }],
+            },
+            {
+              exact_keys: [{ type: "sha256", value: "dup-sha" }],
+              canonical: false,
+              perceptual: [{ type: "dhash", value: "e".repeat(64), algo: "dhash16-v1" }],
+            },
+          ],
+        },
+      ],
+    };
+
+    const s1 = await store.seedMessages(seedPayload);
+    assert.equal(s1.ok, true);
+    assert.equal(s1.exact_inserted, 2);
+    // Tylko element canonical=true zapisuje perceptual i vhash_frame (brak dryfu A≈B≈C)
+    assert.equal((await store.first("SELECT COUNT(*) AS n FROM perceptual_fingerprints")).n, 1);
+    assert.equal((await store.first("SELECT COUNT(*) AS n FROM vhash_frame")).n, 1);
+    assert.equal((await store.first("SELECT COUNT(*) AS n FROM publications")).n, 1);
+
+    // Ponowne uruchomienie tego samego seeda -> 0 zapisów D1!
+    const writesBefore = d1.writes;
+    const s2 = await store.seedMessages(seedPayload);
+    assert.equal(s2.ok, true);
+    assert.equal(s2.exact_inserted, 0);
+    assert.equal(d1.writes, writesBefore, "Powtórny seed tych samych wiadomości nie może generować zapisów D1");
+
+    // Kursor backfillu + latest_message_id z publications
+    await store.setSeedCursor({ channel_id: "ch-seed", before_message_id: "999999999999999999" });
+    const cur = await store.getSeedCursor("ch-seed");
+    assert.equal(cur.ok, true);
+    assert.equal(cur.before_message_id, "999999999999999999");
+    assert.equal(cur.latest_message_id, "1000000000000000099");
+
+    await store.setSeedCursor({ channel_id: "ch-seed", reset: true });
+    assert.equal((await store.getSeedCursor("ch-seed")).before_message_id, null);
+
+    // Reconcile operacji uncertain po stopce discord_nonce (-# op:<nonce>)
+    const cUnc = await store.claim({
+      operation_id: "op-rec-1",
+      exact_keys: [{ type: "sha256", value: "unc-sha" }],
+      channel_id: "ch-seed",
+    });
+    await store.beginPublish({
+      operation_id: "op-rec-1",
+      request_hash: cUnc.request_hash,
+      discord_nonce: "deadbeef12345678",
+    });
+    await store.finalizePublish({
+      operation_id: "op-rec-1",
+      request_hash: cUnc.request_hash,
+      outcome: "uncertain",
+      channel_id: "ch-seed",
+    });
+
+    const rec = await store.reconcileMarkPublished({
+      items: [
+        {
+          channel_id: "ch-seed",
+          discord_message_id: "2000000000000000001",
+          discord_nonce: "deadbeef12345678",
+          perceptual: [{ type: "dhash", value: "c".repeat(64), algo: "dhash16-v1" }],
+        },
+      ],
+    });
+    assert.equal(rec.ok, true);
+    assert.equal(rec.reconciled, 1);
+
+    const opAfter = await store.first("SELECT status, discord_message_id FROM operations WHERE operation_id = 'op-rec-1'");
+    assert.equal(opAfter.status, "published");
+    assert.equal(opAfter.discord_message_id, "2000000000000000001");
+
+    const recIdem = await store.reconcileMarkPublished({
+      items: [
+        {
+          channel_id: "ch-seed",
+          discord_message_id: "2000000000000000001",
+          discord_nonce: "deadbeef12345678",
+        },
+      ],
+    });
+    assert.equal(recIdem.reconciled, 0);
+    assert.equal(recIdem.already_published, 1);
+  }
+
   console.log("worker dedup tests: ALL PASSED");
 }
 

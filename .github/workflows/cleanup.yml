@@ -3,10 +3,17 @@ name: Cleanup duplicate / dead posts
 on:
   workflow_dispatch:
     inputs:
-      apply:
-        description: 'Set to "apply" to delete; anything else = dry-run'
+      mode:
+        description: "Tryb działania (seed-* nigdy nic nie usuwa; apply-exact usuwa tylko duplikaty 1:1)"
         required: true
+        type: choice
         default: "dry-run"
+        options:
+          - "dry-run"
+          - "seed-incremental"
+          - "seed-backfill"
+          - "apply-exact"
+          - "apply-full"
       max:
         description: "Max bot messages per channel"
         required: false
@@ -29,16 +36,32 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
-      - name: Install
-        run: pip install -r requirements.txt
+      - name: Install dependencies (FFmpeg + Python)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -r requirements.txt
       - name: Run cleanup
         env:
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
           STATE_API_URL: ${{ secrets.STATE_API_URL }}
           STATE_SECRET: ${{ secrets.STATE_SECRET }}
+          DEDUP_BACKEND: ${{ vars.DEDUP_BACKEND || 'd1' }}
         run: |
-          if [ "${{ inputs.apply }}" = "apply" ]; then
-            python cleanup_channels.py --apply --max ${{ inputs.max }}
-          else
-            python cleanup_channels.py --max ${{ inputs.max }}
-          fi
+          case "${{ inputs.mode }}" in
+            seed-incremental)
+              python cleanup_channels.py --seed-posted --reconcile --incremental --dups-only --max "${{ inputs.max }}"
+              ;;
+            seed-backfill)
+              python cleanup_channels.py --seed-posted --reconcile --backfill --dups-only --max "${{ inputs.max }}"
+              ;;
+            apply-exact)
+              python cleanup_channels.py --apply --exact-only --seed-posted --reconcile --max "${{ inputs.max }}"
+              ;;
+            apply-full)
+              python cleanup_channels.py --apply --seed-posted --reconcile --max "${{ inputs.max }}"
+              ;;
+            *)
+              python cleanup_channels.py --max "${{ inputs.max }}"
+              ;;
+          esac

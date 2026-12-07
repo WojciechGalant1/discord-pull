@@ -5,8 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import uuid
 from typing import Any
+from urllib.parse import quote
+import uuid
 
 import requests
 
@@ -160,6 +161,29 @@ class DedupClient:
         data.setdefault("http_status", r.status_code)
         return data
 
+    def _get(self, path: str, timeout: int = 30, retries: int = 3) -> dict:
+        try:
+            r = request_with_retries(
+                "GET",
+                f"{self.base}{path}",
+                session=self.session,
+                headers=self._headers(),
+                timeout=timeout,
+                retries=retries,
+                backoff=1.0,
+            )
+        except requests.RequestException as exc:
+            return {"ok": False, "error": "network", "reason": str(exc)[:200]}
+
+        try:
+            data = r.json()
+        except Exception:
+            data = {"ok": False, "error": "bad_json", "http_status": r.status_code}
+        if not isinstance(data, dict):
+            data = {"ok": False, "error": "bad_json"}
+        data.setdefault("http_status", r.status_code)
+        return data
+
     def claim(self, operation_id: str, exact_keys: list[dict], channel_id: str, claimed_by: str) -> dict:
         return self._post(
             "/v1/fp/claim",
@@ -259,6 +283,27 @@ class DedupClient:
             body["groups"] = groups
         return self._post("/v1/fp/migrate-posted", body, timeout=120)
 
+    def seed_messages(self, messages: list[dict]) -> dict:
+        return self._post("/v1/fp/seed", {"messages": messages}, timeout=120)
+
+    def get_seed_cursor(self, channel_id: str) -> dict:
+        return self._get(f"/v1/fp/seed/cursor?channel_id={quote(str(channel_id))}")
+
+    def set_seed_cursor(
+        self, channel_id: str, before_message_id: str | None = None, *, reset: bool = False
+    ) -> dict:
+        return self._post(
+            "/v1/fp/seed/cursor",
+            {
+                "channel_id": str(channel_id),
+                "before_message_id": before_message_id,
+                "reset": reset,
+            },
+        )
+
+    def reconcile_published(self, items: list[dict]) -> dict:
+        return self._post("/v1/fp/reconcile/published", {"items": items}, timeout=90)
+
     def expire_pending(self) -> dict:
         return self._post("/v1/fp/expire", {})
 
@@ -275,9 +320,13 @@ class DedupClient:
         return self._post("/v1/fp/vhash/list", body, timeout=90)
 
 
-def create_dedup_client() -> DedupClient | None:
-    """Tworzy klienta D1 dedup gdy DEDUP_BACKEND=d1 i skonfigurowano STATE_API_URL/STATE_SECRET."""
-    if not dedup_enabled():
+def create_dedup_client(*, require_enabled: bool = True) -> DedupClient | None:
+    """Tworzy klienta D1 dedup gdy skonfigurowano STATE_API_URL/STATE_SECRET.
+
+    `require_enabled=False` pozwala narzędziom administracyjnym (cleanup/seed) pisać do D1
+    nawet wtedy, gdy w lokalnej powłoce nie ustawiono DEDUP_BACKEND=d1.
+    """
+    if require_enabled and not dedup_enabled():
         return None
     base = (os.environ.get("STATE_API_URL") or "").rstrip("/")
     secret = (os.environ.get("STATE_SECRET") or "").strip()

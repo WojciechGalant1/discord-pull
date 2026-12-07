@@ -39,6 +39,7 @@ class Publisher:
         self.history = history
         self.dedup = dedup
         self.role_id = role_id
+        self.quota_exhausted: bool = False
 
     def _claimed_by(self) -> str:
         return f"bot:{os.environ.get('GITHUB_RUN_ID', 'local')}"
@@ -113,6 +114,8 @@ class Publisher:
         extra_exact: list[str] | None = None,
     ) -> SendResult:
         """Publikuje jedną paczkę plików: w trybie D1 egzekwuje claim → channel lease → send → finalize."""
+        if self.quota_exhausted:
+            return SendResult.empty()
         all_keys = list(dict.fromkeys([*(extra_exact or []), *keys]))
 
         if not self.dedup:
@@ -129,9 +132,7 @@ class Publisher:
 
         op_id, req_hash, claim = self._claim_with_retry(exact, str(channel_id))
         if not claim.get("ok"):
-            return self._handle_failed_claim(
-                channel_id, header, files, all_keys, exact, op_id, claim
-            )
+            return self._handle_failed_claim(channel_id, all_keys, exact, op_id, claim)
 
         return self._publish_claimed(
             channel_id=str(channel_id),
@@ -149,8 +150,6 @@ class Publisher:
     def _handle_failed_claim(
         self,
         channel_id: str,
-        header: str,
-        files: list[tuple],
         all_keys: list[str],
         exact: list[dict],
         op_id: str,
@@ -160,20 +159,25 @@ class Publisher:
         reason = str(claim.get("reason") or "")
 
         if is_d1_quota_message(claim):
-            print(f"D1 quota / write limit — fallback json: {reason[:120]}")
-            if self.history.is_duplicate_media(all_keys):
-                return self._soft_skip(all_keys, "", remember_d1=False)
-            return self._publish_plain(channel_id, header, files, all_keys)
+            # Fail-closed: na efemerycznym runnerze GitHub Actions wysyłka bez zapisu do D1
+            # powodowała wysyłanie tych samych postów w pętli przy każdym kolejnym cronie.
+            self.quota_exhausted = True
+            print(
+                f"D1 daily write limit wyczerpany — przerywam publikację do resetu limitu (00:00 UTC): "
+                f"{reason[:140]}"
+            )
+            return SendResult(success=False, complete=False)
 
         if err in ("exact_exists", "identity_conflict"):
-            self.dedup.decision(
-                operation_id=op_id,
-                media_id=claim.get("media_id"),
-                decision="skip",
-                decision_tier="exact",
-                reject_reason=err,
-                channel_id=str(channel_id),
-            )
+            if err == "identity_conflict":
+                self.dedup.decision(
+                    operation_id=op_id,
+                    media_id=claim.get("media_id"),
+                    decision="skip",
+                    decision_tier="exact",
+                    reject_reason=err,
+                    channel_id=str(channel_id),
+                )
             # Dopisz pozostałe klucze exact tylko gdy jest ich więcej niż jeden (i brak konfliktu tożsamości)
             need_remember = err == "exact_exists" and len(exact) > 1
             return self._soft_skip(
@@ -191,10 +195,9 @@ class Publisher:
             )
             return SendResult(success=False, complete=False)
 
-        print(f"D1 claim error: {claim} — fallback json")
-        if self.history.is_duplicate_media(all_keys):
-            return self._soft_skip(all_keys, "", remember_d1=False)
-        return self._publish_plain(channel_id, header, files, all_keys)
+        # Błąd sieci / HTTP 5xx Workera w trybie D1: nigdy nie wysyłaj bez claimu (spróbujemy w kolejnym runie)
+        print(f"D1 claim niedostępny ({err or claim.get('http_status')}) — pomijam wysyłkę w tym przebiegu: {claim}")
+        return SendResult(success=False, complete=False)
 
     def _publish_claimed(
         self,
@@ -213,6 +216,8 @@ class Publisher:
         owner = new_lease_owner()
         lease = self.dedup.acquire_lease(channel_id, owner)
         if not lease.get("ok"):
+            if is_d1_quota_message(lease):
+                self.quota_exhausted = True
             # Egzekwowanie channel lease (pkt 5 planu): brak lease → nie wolno publikować
             print(
                 f"D1 channel lease zajęty lub niedostępny dla #{channel_id} "
@@ -249,6 +254,8 @@ class Publisher:
                 lease_version=lease_version,
             )
             if not bp.get("ok"):
+                if is_d1_quota_message(bp):
+                    self.quota_exhausted = True
                 print(f"D1 begin-publish nieudany ({bp.get('error')}) — release, spróbujemy później")
                 self.dedup.release(op_id, req_hash)
                 return SendResult(success=False, complete=False)
@@ -311,7 +318,7 @@ class Publisher:
         source_label: str = "",
     ) -> SendResult:
         """Pobiera, waliduje i wysyła obrazy/wideo w paczkach do 10 załączników / 9.5 MiB."""
-        if not urls:
+        if not urls or self.quota_exhausted:
             return SendResult.empty()
 
         items: list[tuple[tuple, list[str], list[dict]]] = []
@@ -411,6 +418,8 @@ class Publisher:
         urls: dict | None = None,
     ) -> SendResult:
         """Pobiera i publikuje pojedynczy film RedGifs."""
+        if self.quota_exhausted:
+            return SendResult.empty()
         gif_id = (gif_id or "").strip().lower()
         if not gif_id:
             return SendResult.empty()

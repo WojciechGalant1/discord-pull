@@ -11,7 +11,14 @@ from urllib.parse import urlparse
 
 import requests
 
-from config import DISCORD_API, MAX_UPLOAD_BYTES, MEDIA_TYPES, ROLE_ID, SUPPRESS_EMBEDS
+from config import (
+    DISCORD_API,
+    MAX_UPLOAD_BYTES,
+    MEDIA_TYPES,
+    ROLE_ID,
+    SUPPRESS_EMBEDS,
+    is_d1_quota_message,
+)
 
 USER_AGENT_BOT = "DiscordBot (https://github.com/WojciechGalant1/discord-pull, 1.0)"
 _DEFAULT_SESSION: requests.Session | None = None
@@ -74,6 +81,9 @@ def request_with_retries(
         try:
             response = sess.request(method, url, timeout=timeout, **kwargs)
             if response.status_code in retry_statuses and attempt + 1 < retries:
+                # Dzienny limit zapisów D1 nie zresetuje się po sekundzie — nie ponawiaj 503 d1_quota
+                if response.status_code in (429, 503) and is_d1_quota_message(response.text[:400]):
+                    return response
                 time.sleep(_retry_delay(response, attempt, backoff))
                 continue
             return response

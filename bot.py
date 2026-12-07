@@ -50,12 +50,6 @@ def main() -> None:
 
     print(f"DEDUP_BACKEND={get_dedup_backend()}")
     dedup = create_dedup_client()
-    if dedup:
-        try:
-            exp = dedup.expire_pending()
-            print(f"D1 expire pending claims: {exp}")
-        except Exception as err:
-            print(f"D1 expire skipped: {err}")
 
     sources = state.load_sources()
     if not sources:
@@ -88,18 +82,38 @@ def main() -> None:
         if not chosen:
             print(f"Źródła {only_source} nie ma na liście.")
         index = 0 if fresh_state else state.load_rotation_index() % len(sources)
-        for source in chosen:
-            print(f"Na żądanie (/post): {only_source} → kanał {source[2]}")
-            process_source(source, publisher, redgifs)
-        state.save_progress(history, schedule=state.build_schedule(sources, index))
+        try:
+            for source in chosen:
+                if publisher.quota_exhausted:
+                    break
+                print(f"Na żądanie (/post): {only_source} → kanał {source[2]}")
+                process_source(source, publisher, redgifs)
+        finally:
+            if not publisher.quota_exhausted or history.pending_delta():
+                state.save_progress(history, schedule=state.build_schedule(sources, index))
         return
 
-    index = 0 if fresh_state else state.load_rotation_index() % len(sources)
-    for _ in range(min(SOURCES_PER_RUN, len(sources))):
-        print(f"Kolejka: {source_label(*sources[index][:2])} ({index + 1}/{len(sources)})")
-        process_source(sources[index], publisher, redgifs)
-        index = (index + 1) % len(sources)
-        state.save_progress(history, index, state.build_schedule(sources, index))
+    start_index = 0 if fresh_state else state.load_rotation_index() % len(sources)
+    index = start_index
+    processed = 0
+    try:
+        for _ in range(min(SOURCES_PER_RUN, len(sources))):
+            if publisher.quota_exhausted:
+                break
+            print(f"Kolejka: {source_label(*sources[index][:2])} ({index + 1}/{len(sources)})")
+            process_source(sources[index], publisher, redgifs)
+            if publisher.quota_exhausted:
+                break
+            index = (index + 1) % len(sources)
+            processed += 1
+    finally:
+        # Jeden zapis /state na przebieg zamiast 5× (5-krotnie mniejsze zużycie limitu zapisów D1)
+        if processed > 0 or history.pending_delta():
+            state.save_progress(
+                history,
+                index if processed > 0 else None,
+                state.build_schedule(sources, index) if processed > 0 else None,
+            )
 
 
 if __name__ == "__main__":

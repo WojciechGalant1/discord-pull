@@ -163,6 +163,50 @@ class TestPublisher(unittest.TestCase):
         self.assertNotIn(f"dhash:{H2}", hist)  # brak dryfu perceptual przy soft-skipie!
         names = [c[0] for c in dedup.calls]
         self.assertNotIn("remember_exact", names)
+        self.assertNotIn("decision", names)  # brak zapisu do decisions na rutynowym exact_exists
+
+    def test_d1_quota_and_500_fail_closed_never_spam_discord(self) -> None:
+        hist = PostedHistory()
+        dedup = FakeDedupClient(
+            claim_res={
+                "ok": False,
+                "error": "d1_quota",
+                "reason": "D1_ERROR: Your account has exceeded D1's free tier daily row write limit.",
+            }
+        )
+        pub = Publisher(hist, dedup=dedup)
+        with patch("publisher.post_to_discord") as mock_discord:
+            res = pub.publish_files(
+                "ch-1",
+                "",
+                [("a.mp4", b"vid", "video/mp4")],
+                ["sha256:new-item"],
+            )
+            mock_discord.assert_not_called()
+        self.assertFalse(res.success)
+        self.assertFalse(res.complete)
+        self.assertTrue(pub.quota_exhausted)
+
+        # Kolejne wywołania w tym samym przebiegu są natychmiast przerywane bez pobierania i bez zapytań D1
+        calls_before = len(dedup.calls)
+        with patch("publisher.download_file_within_limit") as mock_dl:
+            res2 = pub.send_media("ch-1", "", ["https://i.redd.it/x.jpg"], "p1")
+            mock_dl.assert_not_called()
+        self.assertFalse(res2.success)
+        self.assertEqual(len(dedup.calls), calls_before)
+
+        # Również błąd HTTP 500 HTML z Cloudflare nie może robić fail-open na Discorda
+        dedup_500 = FakeDedupClient(
+            claim_res={"ok": False, "error": "bad_json", "http_status": 500, "text": "<!DOCTYPE html>"}
+        )
+        pub_500 = Publisher(PostedHistory(), dedup=dedup_500)
+        with patch("publisher.post_to_discord") as mock_discord_500:
+            res_500 = pub_500.publish_files(
+                "ch-1", "", [("b.jpg", b"img", "image/jpeg")], ["sha256:item-500"]
+            )
+            mock_discord_500.assert_not_called()
+        self.assertFalse(res_500.success)
+        self.assertFalse(res_500.complete)
 
 
 class TestCleanupFiltering(unittest.TestCase):
@@ -184,6 +228,80 @@ class TestCleanupFiltering(unittest.TestCase):
         self.assertTrue(any(k.startswith("sha256:") for k in exact))
         self.assertIn("redgifs:cooltiger", exact)
         self.assertFalse(any("discordapp" in k for k in exact))
+
+    def test_partial_gallery_is_never_deleted_when_one_photo_is_unique(self) -> None:
+        seen_exact = {"sha256:old-photo"}
+        seen_perc = PerceptualIndex()
+        partial_gallery = cleanup_channels.MessageScan(
+            message_id="100",
+            published_at_ms=1700000000000,
+            discord_nonce=None,
+            items=[
+                cleanup_channels.AttachmentScan(exact_keys=["sha256:old-photo"]),
+                cleanup_channels.AttachmentScan(
+                    exact_keys=["sha256:brand-new-photo"], perceptual_keys=[f"dhash:{H1}"]
+                ),
+            ],
+            extra_link_keys=[],
+            unreadable_attachments=0,
+            seed_status="complete",
+        )
+        msg_dup, evaluated = cleanup_channels.evaluate_message_duplication(
+            partial_gallery, seen_exact, seen_perc
+        )
+        self.assertFalse(msg_dup, "Galeria z choć jednym unikalnym zdjęciem nie może być usunięta")
+        self.assertEqual([is_dup for _it, is_dup in evaluated], [True, False])
+
+        # Gdy wszystkie zdjęcia w galerii są już znane -> wiadomość jest duplikatem
+        full_dup_gallery = cleanup_channels.MessageScan(
+            message_id="101",
+            published_at_ms=1700000001000,
+            discord_nonce=None,
+            items=[
+                cleanup_channels.AttachmentScan(exact_keys=["sha256:old-photo"]),
+                cleanup_channels.AttachmentScan(exact_keys=["sha256:old-photo"]),
+            ],
+            extra_link_keys=[],
+            unreadable_attachments=0,
+            seed_status="complete",
+        )
+        msg_dup2, _ = cleanup_channels.evaluate_message_duplication(
+            full_dup_gallery, seen_exact, seen_perc
+        )
+        self.assertTrue(msg_dup2)
+
+    def test_exact_only_preserves_visual_near_dups_and_blocks_perceptual_drift_in_seed(self) -> None:
+        seen_exact = {"sha256:orig"}
+        seen_perc = PerceptualIndex([f"dhash:{H1}"])
+        near = "f" * 31 + "e" + "0" * 32  # 1 bit różnicy od H1
+        scan = cleanup_channels.MessageScan(
+            message_id="202",
+            published_at_ms=1700000002000,
+            discord_nonce=cleanup_channels.extract_discord_nonce("<@&1>\n-# op:abcdef0123456789"),
+            items=[
+                cleanup_channels.AttachmentScan(
+                    exact_keys=["sha256:different-bytes"],
+                    perceptual_keys=[f"dhash:{near}"],
+                )
+            ],
+            extra_link_keys=[],
+            unreadable_attachments=0,
+            seed_status="complete",
+        )
+        self.assertEqual(scan.discord_nonce, "abcdef0123456789")
+
+        msg_dup_exact, evaluated = cleanup_channels.evaluate_message_duplication(
+            scan, seen_exact, seen_perc, exact_only=True
+        )
+        self.assertFalse(msg_dup_exact, "--exact-only nie może kasować dopasowań wyłącznie wizualnych")
+        # Ale w seedzie D1 ten element ma canonical=False (chroni przed łańcuchem A≈B≈C!)
+        entry = cleanup_channels._build_d1_seed_entry(
+            "ch-1", scan, evaluated, include_publication=True
+        )
+        self.assertIsNotNone(entry)
+        assert entry is not None
+        self.assertFalse(entry["media_items"][0]["canonical"])
+        self.assertEqual(entry["media_items"][0]["perceptual"], [])
 
 
 if __name__ == "__main__":
