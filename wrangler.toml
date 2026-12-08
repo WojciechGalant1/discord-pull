@@ -14,6 +14,5 @@ database_id = "576ffcd1-a01d-4ec7-947f-543f5acf7f57"
 crons = ["*/10 * * * *"]
 
 # Sekrety (wrangler secret put …): DISCORD_PUBLIC_KEY, GITHUB_TOKEN, STATE_SECRET
-# Zwykłe zmienne możesz też ustawić w dashboardzie:
-# [vars]
-# GITHUB_REPO = "WojciechGalant1/discord-pull"
+[vars]
+GITHUB_REPO = "WojciechGalant1/discord-pull"

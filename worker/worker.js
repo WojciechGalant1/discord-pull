@@ -34,37 +34,48 @@ export default {
       return new Response("Method not allowed", { status: 405 });
     }
 
-    const signature = request.headers.get("X-Signature-Ed25519");
-    const timestamp = request.headers.get("X-Signature-Timestamp");
-    const body = await request.text();
-    if (!signature || !timestamp || !(await isValidSignature(env.DISCORD_PUBLIC_KEY, signature, timestamp + body))) {
-      return new Response("invalid request signature", { status: 401 });
-    }
+    try {
+      const signature = request.headers.get("X-Signature-Ed25519");
+      const timestamp = request.headers.get("X-Signature-Timestamp");
+      const body = await request.text();
+      if (!signature || !timestamp || !(await isValidSignature(env.DISCORD_PUBLIC_KEY, signature, timestamp + body))) {
+        const cleanKey = cleanHex(env.DISCORD_PUBLIC_KEY);
+        console.error(
+          `Discord interaction 401: sig=${Boolean(signature)} ts=${Boolean(timestamp)} pubKeyHexLen=${cleanKey ? cleanKey.length : 0}`,
+        );
+        return new Response("invalid request signature", { status: 401 });
+      }
 
-    const interaction = JSON.parse(body);
-    if (interaction.type === 1) {
-      return reply({ type: 1 });
-    }
-    if (interaction.type === 4) {
-      return reply({ type: 8, data: { choices: await autocomplete(env, interaction) } });
-    }
-    if (interaction.type !== 2) {
-      return message("Unknown interaction.");
-    }
+      const interaction = JSON.parse(body);
+      if (interaction.type === 1) {
+        return reply({ type: 1 });
+      }
+      if (interaction.type === 4) {
+        return reply({ type: 8, data: { choices: await autocomplete(env, interaction) } });
+      }
+      if (interaction.type !== 2) {
+        return message("Unknown interaction.");
+      }
 
-    switch (interaction.data.name) {
-      case "when":
-        return message(await safely(() => whenText(env, interaction)));
-      case "list":
-        return message(await safely(() => listText(env)));
-      case "add":
-        return deferred(ctx, interaction, () => addSource(env, interaction));
-      case "remove":
-        return deferred(ctx, interaction, () => removeSource(env, interaction));
-      case "post":
-        return deferred(ctx, interaction, () => postNow(env, interaction));
-      default:
-        return message("Unknown command.");
+      // Wszystkie komendy odpowiadają natychmiast (type: 5, <1 ms), zanim Worker wykona zapytania
+      // transatlantyckie do bazy D1 w Europie — eliminuje timeout 3 s po stronie Discorda.
+      switch (interaction.data.name) {
+        case "when":
+          return deferred(ctx, interaction, () => whenText(env, interaction));
+        case "list":
+          return deferred(ctx, interaction, () => listText(env));
+        case "add":
+          return deferred(ctx, interaction, () => addSource(env, interaction));
+        case "remove":
+          return deferred(ctx, interaction, () => removeSource(env, interaction));
+        case "post":
+          return deferred(ctx, interaction, () => postNow(env, interaction));
+        default:
+          return message("Unknown command.");
+      }
+    } catch (err) {
+      console.error("Interaction uncaught error:", String(err?.message || err).slice(0, 200));
+      return new Response("internal error", { status: 500 });
     }
   },
 
@@ -142,10 +153,24 @@ async function handleState(request, env) {
 
 // ---------- Discord ----------
 
+function cleanHex(raw) {
+  const s = String(raw || "")
+    .trim()
+    .replace(/^["']|["']$/g, "")
+    .replace(/^0x/i, "")
+    .trim();
+  return /^[0-9a-f]+$/i.test(s) && s.length % 2 === 0 ? s : null;
+}
+
 async function isValidSignature(publicKey, signature, payload) {
   try {
-    const key = await crypto.subtle.importKey("raw", fromHex(publicKey), { name: "Ed25519" }, false, ["verify"]);
-    return await crypto.subtle.verify("Ed25519", key, fromHex(signature), new TextEncoder().encode(payload));
+    const pubHex = cleanHex(publicKey);
+    const sigHex = cleanHex(signature);
+    if (!pubHex || pubHex.length !== 64 || !sigHex || sigHex.length !== 128) {
+      return false;
+    }
+    const key = await crypto.subtle.importKey("raw", fromHex(pubHex), { name: "Ed25519" }, false, ["verify"]);
+    return await crypto.subtle.verify("Ed25519", key, fromHex(sigHex), new TextEncoder().encode(payload));
   } catch {
     return false;
   }
@@ -167,11 +192,18 @@ function deferred(ctx, interaction, work) {
   ctx.waitUntil(
     (async () => {
       const content = await safely(work);
-      await fetch(`https://discord.com/api/v10/webhooks/${interaction.application_id}/${interaction.token}/messages/@original`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ content: truncate(content), allowed_mentions: { parse: [] } }),
-      });
+      const res = await fetch(
+        `https://discord.com/api/v10/webhooks/${interaction.application_id}/${interaction.token}/messages/@original`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content: truncate(content), allowed_mentions: { parse: [] } }),
+          signal: AbortSignal.timeout(15_000),
+        },
+      );
+      if (!res.ok) {
+        console.error("Discord webhook PATCH @original failed:", res.status, (await res.text()).slice(0, 200));
+      }
     })(),
   );
   return reply({ type: 5, data: { flags: EPHEMERAL } });
@@ -181,6 +213,7 @@ async function safely(work) {
   try {
     return await work();
   } catch (error) {
+    console.error("Interaction handler error:", error?.message || error);
     return `Something went wrong: ${error.message}`;
   }
 }
@@ -195,8 +228,18 @@ function option(interaction, name) {
 
 // ---------- GitHub (tylko dispatch Actions) ----------
 
-function github(env, path, init = {}) {
-  return fetch(`https://api.github.com/repos/${env.GITHUB_REPO}/${path}`, {
+async function resolveGithubRepo(env) {
+  const configured = String(env.GITHUB_REPO || "").trim();
+  if (configured) return configured;
+  const fromDb = await store(env).getMeta("repository", null);
+  if (typeof fromDb === "string" && fromDb.trim()) return fromDb.trim();
+  throw new Error("GITHUB_REPO is not configured in Worker vars");
+}
+
+async function github(env, path, init = {}) {
+  const repo = await resolveGithubRepo(env);
+  return fetch(`https://api.github.com/repos/${repo}/${path}`, {
+    signal: AbortSignal.timeout(12_000),
     ...init,
     headers: {
       Authorization: `Bearer ${env.GITHUB_TOKEN}`,
@@ -231,11 +274,15 @@ async function feedAlreadyBusy(env) {
 }
 
 async function dispatchScheduled(env, minutes) {
-  if (await feedAlreadyBusy(env)) {
-    console.log("skip cron dispatch: feed workflow already queued/running");
-    return;
+  try {
+    if (await feedAlreadyBusy(env)) {
+      console.log("skip cron dispatch: feed workflow already queued/running");
+      return;
+    }
+    await dispatchWorkflow(env, { interval_minutes: String(minutes) });
+  } catch (err) {
+    console.error("dispatchScheduled error:", String(err?.message || err).slice(0, 200));
   }
-  await dispatchWorkflow(env, { interval_minutes: String(minutes) });
 }
 
 // ---------- Źródła ----------
@@ -262,10 +309,13 @@ function parseSource(text) {
 async function sourceExists(source) {
   try {
     if (source.type === "redgifs") {
-      const auth = await fetch("https://api.redgifs.com/v2/auth/temporary");
+      const auth = await fetch("https://api.redgifs.com/v2/auth/temporary", {
+        signal: AbortSignal.timeout(8_000),
+      });
       const { token } = await auth.json();
       const res = await fetch(`https://api.redgifs.com/v2/niches/${encodeURIComponent(source.name)}/gifs?count=1`, {
         headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(8_000),
       });
       if (res.status === 404) return false;
       return res.ok ? ((await res.json()).gifs || []).length > 0 : null;
@@ -273,6 +323,7 @@ async function sourceExists(source) {
     const field = source.type === "reddit" ? "subreddit" : "author";
     const res = await fetch(
       `https://arctic-shift.photon-reddit.com/api/posts/search?${field}=${encodeURIComponent(source.name)}&limit=1`,
+      { signal: AbortSignal.timeout(10_000) },
     );
     return res.ok ? ((await res.json()).data || []).length > 0 : null;
   } catch {
