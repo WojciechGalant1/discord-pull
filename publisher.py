@@ -260,9 +260,8 @@ class Publisher:
                 self.dedup.release(op_id, req_hash)
                 return SendResult(success=False, complete=False)
 
-            content = f"{header}\n-# op:{nonce}" if header else f"-# op:{nonce}"
             ok, message_id, status = post_to_discord(
-                channel_id, content, files=files, embeds=False, role_id=self.role_id
+                channel_id, header, files=files, embeds=False, role_id=self.role_id
             )
             perc, frames = perceptual_payload(all_keys, vhash_frames=vhash_frames)
 
