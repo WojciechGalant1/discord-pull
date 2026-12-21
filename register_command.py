@@ -39,6 +39,9 @@ COMMANDS = [
     command("remove", "Remove a source", [source_option("Source to remove", True)], manage=True),
     command("post", "Post from a source right now, without waiting for its turn",
             [source_option("Source to post from", True)], manage=True),
+    command("reddit", "Temporarily pause or resume Reddit sources (r/ and u/)",
+            [{"type": 5, "name": "enabled", "description": "True = active, False = paused (omit to check status)", "required": False}],
+            manage=True),
 ]
 
 app = requests.get(f"{API}/applications/@me", headers=HEADERS, timeout=15)

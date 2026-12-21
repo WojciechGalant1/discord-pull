@@ -170,11 +170,12 @@ export class Store {
 
   /** Stan bez pełnej listy posted (PUT response / conflict) — unika ogromnego JSON. */
   async exportStateSlim(postedCount = null) {
-    const [sources, rotation, schedule, repository, version, count] = await Promise.all([
+    const [sources, rotation, schedule, repository, redditPaused, version, count] = await Promise.all([
       this.listSources(),
       this.getMeta("rotation", { next_index: 0 }),
       this.getMeta("schedule", null),
       this.getMeta("repository", null),
+      this.getMeta("reddit_paused", false),
       this.getVersion(),
       postedCount != null ? Promise.resolve(postedCount) : this.getPosted().then((p) => p.length),
     ]);
@@ -185,6 +186,7 @@ export class Store {
       rotation: rotation && typeof rotation === "object" ? rotation : { next_index: 0 },
       schedule,
       repository,
+      reddit_paused: Boolean(redditPaused),
       version,
     };
   }
@@ -236,12 +238,13 @@ export class Store {
   }
 
   async exportState() {
-    const [sources, posted, rotation, schedule, repository, version] = await Promise.all([
+    const [sources, posted, rotation, schedule, repository, redditPaused, version] = await Promise.all([
       this.listSources(),
       this.getPosted(),
       this.getMeta("rotation", { next_index: 0 }),
       this.getMeta("schedule", null),
       this.getMeta("repository", null),
+      this.getMeta("reddit_paused", false),
       this.getVersion(),
     ]);
     return {
@@ -251,6 +254,7 @@ export class Store {
       rotation: rotation && typeof rotation === "object" ? rotation : { next_index: 0 },
       schedule,
       repository,
+      reddit_paused: Boolean(redditPaused),
       version,
     };
   }

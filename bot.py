@@ -76,6 +76,9 @@ def main() -> None:
     publisher = Publisher(history=history, dedup=dedup, role_id=ROLE_ID)
     redgifs = RedGifsClient()
     only_source = os.environ.get("ONLY_SOURCE", "").strip()
+    reddit_paused = state.is_reddit_paused()
+    if reddit_paused:
+        print("Reddit tymczasowo wstrzymany (reddit_paused=True) — pomijam źródła r/ i u/.")
 
     if only_source:
         chosen = [s for s in sources if source_label(s[0], s[1]).lower() == only_source.lower()]
@@ -86,6 +89,9 @@ def main() -> None:
             for source in chosen:
                 if publisher.quota_exhausted:
                     break
+                if reddit_paused and source[0] in ("reddit", "user"):
+                    print(f"Pomijam {source_label(source[0], source[1])} — Reddit jest wstrzymany.")
+                    continue
                 print(f"Na żądanie (/post): {only_source} → kanał {source[2]}")
                 process_source(source, publisher, redgifs)
         finally:
@@ -96,16 +102,24 @@ def main() -> None:
     start_index = 0 if fresh_state else state.load_rotation_index() % len(sources)
     index = start_index
     processed = 0
+    visited = 0
     try:
-        for _ in range(min(SOURCES_PER_RUN, len(sources))):
+        while processed < min(SOURCES_PER_RUN, len(sources)) and visited < len(sources):
             if publisher.quota_exhausted:
                 break
-            print(f"Kolejka: {source_label(*sources[index][:2])} ({index + 1}/{len(sources)})")
-            process_source(sources[index], publisher, redgifs)
+            src = sources[index]
+            visited += 1
+            if reddit_paused and src[0] in ("reddit", "user"):
+                index = (index + 1) % len(sources)
+                continue
+            print(f"Kolejka: {source_label(*src[:2])} ({index + 1}/{len(sources)})")
+            process_source(src, publisher, redgifs)
             if publisher.quota_exhausted:
                 break
             index = (index + 1) % len(sources)
             processed += 1
+        if reddit_paused and processed == 0:
+            print("Brak aktywnych źródeł poza wstrzymanym Redditem.")
     finally:
         # Jeden zapis /state na przebieg zamiast 5× (5-krotnie mniejsze zużycie limitu zapisów D1)
         if processed > 0 or history.pending_delta():

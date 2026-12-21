@@ -266,6 +266,17 @@ class StateStore:
         data = read_json(SOURCES_FILE, {})
         return self._parse_sources_list(data.get("sources"), data.get("repository"))
 
+    def is_reddit_paused(self) -> bool:
+        """True gdy tymczasowo wyłączono źródła Reddit (zmienna REDDIT_PAUSED lub /reddit w D1)."""
+        env_val = (os.environ.get("REDDIT_PAUSED") or "").strip().lower()
+        if env_val in ("1", "true", "yes", "on"):
+            return True
+        if env_val in ("0", "false", "no", "off"):
+            return False
+        if self.is_remote:
+            return bool(self.fetch_remote().get("reddit_paused"))
+        return False
+
     def state_is_from_other_repo(self) -> bool:
         if not self.repository:
             return False

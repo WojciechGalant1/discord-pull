@@ -70,6 +70,8 @@ export default {
           return deferred(ctx, interaction, () => removeSource(env, interaction));
         case "post":
           return deferred(ctx, interaction, () => postNow(env, interaction));
+        case "reddit":
+          return deferred(ctx, interaction, () => toggleReddit(env, interaction));
         default:
           return message("Unknown command.");
       }
@@ -376,13 +378,33 @@ async function removeSource(env, interaction) {
   return `Removed \`${label(source)}\`${channelId ? ` from <#${channelId}>` : ""}.`;
 }
 
+async function toggleReddit(env, interaction) {
+  const db = store(env);
+  const enabled = option(interaction, "enabled");
+  if (typeof enabled !== "boolean") {
+    const paused = Boolean(await db.getMeta("reddit_paused", false));
+    return paused
+      ? "⏸️ Reddit sources (`r/…`, `u/…`) are currently **paused**. Use `/reddit enabled:True` to resume."
+      : "▶️ Reddit sources (`r/…`, `u/…`) are currently **enabled**. Use `/reddit enabled:False` to pause.";
+  }
+  const paused = !enabled;
+  await db.setMeta("reddit_paused", paused);
+  return paused
+    ? "⏸️ Reddit sources (`r/…`, `u/…`) are now **paused**. Only RedGifs sources will run until you resume with `/reddit enabled:True`."
+    : "▶️ Reddit sources (`r/…`, `u/…`) are now **enabled**.";
+}
+
 async function postNow(env, interaction) {
   const source = parseSource(option(interaction, "source") || "");
   const sources = await loadSources(env);
   if (!source || !sources.some((item) => sameSource(item, source))) {
     return "This source is not on the list. Add it first with /add.";
   }
-  const name = label(sources.find((item) => sameSource(item, source)));
+  const match = sources.find((item) => sameSource(item, source));
+  if (match.type !== "redgifs" && (await store(env).getMeta("reddit_paused", false))) {
+    return "⏸️ Reddit sources are currently paused. Re-enable them first with `/reddit enabled:True`.";
+  }
+  const name = label(match);
   await dispatchWorkflow(env, { source: name });
   return `Started \`${name}\`. New posts should appear in about 1–2 minutes (later if a scheduled run is in progress).`;
 }
@@ -410,11 +432,18 @@ async function autocomplete(env, interaction) {
 // ---------- /list i /when ----------
 
 async function listText(env) {
-  const sources = await loadSources(env);
+  const db = store(env);
+  const [sources, redditPaused] = await Promise.all([
+    db.listSources(),
+    db.getMeta("reddit_paused", false),
+  ]);
   if (!sources.length) {
     return "No sources yet. Add one with /add.";
   }
-  return [`**Sources (${sources.length}):**`, ...sources.map((source) => `\`${label(source)}\` → <#${source.channel_id}>`)].join("\n");
+  const header = redditPaused
+    ? [`**Sources (${sources.length})** — ⏸️ Reddit paused (\`/reddit enabled:True\` to resume):`]
+    : [`**Sources (${sources.length}):**`];
+  return [...header, ...sources.map((source) => `\`${label(source)}\` → <#${source.channel_id}>`)].join("\n");
 }
 
 async function whenText(env, interaction) {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import unittest
 from unittest.mock import patch
 
@@ -9,7 +10,7 @@ import cleanup_channels
 from dedup_client import perceptual_payload
 from media_dedup import PerceptualIndex, exact_media_keys
 from publisher import Publisher
-from state_store import PostedHistory
+from state_store import PostedHistory, StateStore
 
 H1 = "f" * 32 + "0" * 32
 H2 = "0" * 32 + "f" * 32
@@ -302,6 +303,21 @@ class TestCleanupFiltering(unittest.TestCase):
         assert entry is not None
         self.assertFalse(entry["media_items"][0]["canonical"])
         self.assertEqual(entry["media_items"][0]["perceptual"], [])
+
+
+class TestRedditPause(unittest.TestCase):
+    def test_is_reddit_paused_from_remote_state_and_env_override(self) -> None:
+        st = StateStore(api_url="https://example.workers.dev", secret="sec")
+        st._remote_cache = {"reddit_paused": True}
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("REDDIT_PAUSED", None)
+            self.assertTrue(st.is_reddit_paused())
+            os.environ["REDDIT_PAUSED"] = "false"
+            self.assertFalse(st.is_reddit_paused())
+            os.environ["REDDIT_PAUSED"] = "1"
+            st._remote_cache = {"reddit_paused": False}
+            self.assertTrue(st.is_reddit_paused())
+        os.environ.pop("REDDIT_PAUSED", None)
 
 
 if __name__ == "__main__":

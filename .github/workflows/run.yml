@@ -52,6 +52,7 @@ jobs:
           ONLY_SOURCE: ${{ inputs.source }}
           # json (domyślne) | d1 (trwały indeks D1 z claim i lease)
           DEDUP_BACKEND: ${{ vars.DEDUP_BACKEND || 'json' }}
+          REDDIT_PAUSED: ${{ vars.REDDIT_PAUSED || '' }}
           DEDUP_CACHE_DIR: .dedup_cache
         run: python bot.py
       - name: Save dedup cache
