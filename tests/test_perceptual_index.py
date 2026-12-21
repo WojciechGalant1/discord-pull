@@ -55,8 +55,12 @@ class TestPerceptualIndex(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         os.environ["DEDUP_CACHE_DIR"] = self.tmp.name
+        self._orig_limits = (dedup_client._PERC_PAGE_LIMIT, dedup_client._VHASH_PAGE_LIMIT)
+        dedup_client._PERC_PAGE_LIMIT = 2
+        dedup_client._VHASH_PAGE_LIMIT = 2
 
     def tearDown(self):
+        dedup_client._PERC_PAGE_LIMIT, dedup_client._VHASH_PAGE_LIMIT = self._orig_limits
         self.tmp.cleanup()
         os.environ.pop("DEDUP_CACHE_DIR", None)
 

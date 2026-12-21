@@ -387,13 +387,17 @@ def _save_cache(cache: dict) -> None:
         print(f"Ostrzeżenie: nie zapisano cache perceptual: {exc}")
 
 
-def _sync_rows(fetch, cursor_key: str, cache: dict, on_row) -> bool:
+def _sync_rows(fetch, cursor_key: str, cache: dict, on_row, *, page_limit: int) -> bool:
     """Pobiera przyrost; True gdy Worker obsługuje kursor rowid (cache można zapisać)."""
     after = int(cache.get(cursor_key) or 0)
     since = 0
     rowid_mode = True
     for _ in range(200):
-        res = fetch(after_id=after, since=since) if rowid_mode else fetch(since=since)
+        res = (
+            fetch(after_id=after, since=since, limit=page_limit)
+            if rowid_mode
+            else fetch(since=since, limit=page_limit)
+        )
         if not res.get("ok"):
             raise RuntimeError(f"D1 list error: {res.get('error')} {res.get('reason') or ''}".strip())
         rows = res.get("rows") or []
@@ -414,7 +418,13 @@ def _sync_rows(fetch, cursor_key: str, cache: dict, on_row) -> bool:
             if new_since <= since:
                 break
             since = new_since
+        if len(rows) < page_limit:
+            break
     return rowid_mode
+
+
+_PERC_PAGE_LIMIT = 10000
+_VHASH_PAGE_LIMIT = 20000
 
 
 def load_perceptual_index(client: DedupClient) -> set[str]:
@@ -435,8 +445,15 @@ def load_perceptual_index(client: DedupClient) -> set[str]:
         if mid and h:
             vhash.setdefault(mid, {})[str(r.get("frame_idx"))] = h
 
-    rowid_ok = _sync_rows(client.list_perceptual, "dhash_after", cache, on_dhash)
-    rowid_ok = _sync_rows(client.list_vhash_frames, "vhash_after", cache, on_frame) and rowid_ok
+    rowid_ok = _sync_rows(
+        client.list_perceptual, "dhash_after", cache, on_dhash, page_limit=_PERC_PAGE_LIMIT
+    )
+    rowid_ok = (
+        _sync_rows(
+            client.list_vhash_frames, "vhash_after", cache, on_frame, page_limit=_VHASH_PAGE_LIMIT
+        )
+        and rowid_ok
+    )
     if rowid_ok:
         _save_cache(cache)
 

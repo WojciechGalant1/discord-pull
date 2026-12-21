@@ -743,11 +743,11 @@ export class DedupStore {
     if (body.after_id != null) {
       const rows = await this.all(
         `SELECT fingerprint_id AS rid, media_id, type, value, algo FROM perceptual_fingerprints
-         WHERE fingerprint_id > ? AND type = ? AND algo = ?
+         WHERE type = ? AND algo = ? AND fingerprint_id > ?
          ORDER BY fingerprint_id ASC LIMIT ?`,
-        Number(body.after_id) || 0,
         type,
         algo,
+        Number(body.after_id) || 0,
         limit,
       );
       return { ok: true, rows, cursor: "rowid" };
@@ -769,9 +769,10 @@ export class DedupStore {
     const algo = String(body.algo || "vhash-frames-v1");
     const limit = Math.min(Number(body.limit) || 20000, 50000);
     if (body.after_id != null) {
+      // +algo wyłącza użycie indeksu vhash_by_algo_hash, wymuszając range scan wyłącznie po rowid > ?
       const rows = await this.all(
         `SELECT rowid AS rid, media_id, frame_idx, hash FROM vhash_frame
-         WHERE rowid > ? AND algo = ?
+         WHERE rowid > ? AND +algo = ?
          ORDER BY rowid ASC LIMIT ?`,
         Number(body.after_id) || 0,
         algo,

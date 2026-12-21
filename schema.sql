@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS operations (
 
 CREATE INDEX IF NOT EXISTS operations_by_status ON operations (status, updated_at);
 CREATE INDEX IF NOT EXISTS operations_by_channel ON operations (channel_id, status);
+CREATE INDEX IF NOT EXISTS operations_by_media ON operations (media_id, status);
 
 CREATE TABLE IF NOT EXISTS exact_fingerprints (
   fingerprint_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -83,6 +84,7 @@ CREATE TABLE IF NOT EXISTS perceptual_fingerprints (
 CREATE INDEX IF NOT EXISTS perc_fp_by_algo_value ON perceptual_fingerprints (algo, type, value);
 CREATE INDEX IF NOT EXISTS perc_fp_by_media ON perceptual_fingerprints (media_id, algo);
 CREATE INDEX IF NOT EXISTS perc_fp_updated ON perceptual_fingerprints (type, algo, updated_at);
+CREATE INDEX IF NOT EXISTS perc_fp_by_type_algo_id ON perceptual_fingerprints (type, algo, fingerprint_id);
 
 CREATE TABLE IF NOT EXISTS vhash_frame (
   media_id TEXT NOT NULL,
