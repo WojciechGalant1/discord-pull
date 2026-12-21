@@ -332,6 +332,15 @@ class TestRedGifsTags(unittest.TestCase):
         client.fetch_niche("femboys", order="hot", page=1)
         self.assertEqual(calls[-1][0], "niches/femboys/gifs")
 
+        client.fetch_niche("user:itsaubreyts", order="hot", page=1)
+        self.assertEqual(calls[-1][0], "users/itsaubreyts/search")
+        self.assertEqual(
+            calls[-1][1],
+            {"order": "new", "count": 40, "page": 1, "type": "g"},
+        )
+        client.fetch_niche("user:itsaubreyts", order="top", page=2)
+        self.assertEqual(calls[-1][1]["order"], "top")
+
 
 class TestRedditPause(unittest.TestCase):
     def test_is_reddit_paused_from_remote_state_and_env_override(self) -> None:

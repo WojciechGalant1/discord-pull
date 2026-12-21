@@ -186,7 +186,7 @@ Odpowiedzi są ephemeral (widzi je tylko osoba, która wpisała komendę). Upraw
 
 | Komenda | Co robi | Kto może |
 |---|---|---|
-| `/add source:… [channel:#kanał]` | Dodaje źródło (`r/…`, `u/…`, `redgifs/nisza`, `redgifs/tag:nazwa` lub link) do D1. Bez `channel` — bieżący kanał. | Zarządzanie kanałami |
+| `/add source:… [channel:#kanał]` | Dodaje źródło (`r/…`, `u/…`, `redgifs/nisza`, `redgifs/tag:nazwa`, `redgifs/user:nazwa` lub link) do D1. Bez `channel` — bieżący kanał. | Zarządzanie kanałami |
 | `/remove source:…` | Usuwa źródło (z podpowiedziami). | Zarządzanie kanałami |
 | `/post source:…` | Od razu odpala Actions dla jednego źródła (omija kolejkę). | Zarządzanie kanałami |
 | `/reddit [enabled:True\|False]` | Tymczasowo wstrzymuje lub wznawia wszystkie źródła z Reddita (`r/…`, `u/…`). Bez parametru — sprawdza status. | Zarządzanie kanałami |

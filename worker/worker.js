@@ -297,12 +297,16 @@ function parseSource(text) {
   const value = text.trim();
   let match = value.match(/redgifs\.com\/niches\/([A-Za-z0-9_-]+)/i);
   if (match) return { type: "redgifs", name: match[1].toLowerCase() };
+  match = value.match(/redgifs\.com\/users\/([A-Za-z0-9_-]+)/i);
+  if (match) return { type: "redgifs", name: `user:${match[1].toLowerCase()}` };
   match = value.match(/redgifs\.com\/gifs\/([^/?#]+)/i);
   if (match) return { type: "redgifs", name: `tag:${decodeURIComponent(match[1]).toLowerCase()}` };
   match = value.match(/reddit\.com\/r\/([A-Za-z0-9_]+)/i);
   if (match) return { type: "reddit", name: match[1] };
   match = value.match(/reddit\.com\/(?:u|user)\/([A-Za-z0-9_-]+)/i);
   if (match) return { type: "user", name: match[1] };
+  match = value.replace(/^\//, "").match(/^redgifs[/:]user[/:]([A-Za-z0-9_-]+)\/?$/i);
+  if (match) return { type: "redgifs", name: `user:${match[1].toLowerCase()}` };
   match = value.replace(/^\//, "").match(/^redgifs[/:]tag[/:]([^/\s]+)\/?$/i);
   if (match) return { type: "redgifs", name: `tag:${match[1].toLowerCase()}` };
   match = value.match(/^tag:([^\s]+)$/i);
@@ -321,14 +325,16 @@ async function sourceExists(source) {
         signal: AbortSignal.timeout(8_000),
       });
       const { token } = await auth.json();
-        const apiUrl = source.name.startsWith("tag:")
-          ? `https://api.redgifs.com/v2/gifs/search?tags=${encodeURIComponent(source.name.slice(4))}&order=top7&count=1&type=g`
+      const apiUrl = source.name.startsWith("tag:")
+        ? `https://api.redgifs.com/v2/gifs/search?tags=${encodeURIComponent(source.name.slice(4))}&order=top7&count=1&type=g`
+        : source.name.startsWith("user:")
+          ? `https://api.redgifs.com/v2/users/${encodeURIComponent(source.name.slice(5))}/search?order=new&count=1&type=g`
           : `https://api.redgifs.com/v2/niches/${encodeURIComponent(source.name)}/gifs?count=1`;
-        const res = await fetch(apiUrl, {
-          headers: { Authorization: `Bearer ${token}` },
-          signal: AbortSignal.timeout(8_000),
-        });
-        if(res.status === 404) return false;
+      const res = await fetch(apiUrl, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (res.status === 404) return false;
       return res.ok ? ((await res.json()).gifs || []).length > 0 : null;
     }
     const field = source.type === "reddit" ? "subreddit" : "author";
@@ -353,7 +359,7 @@ async function loadSources(env) {
 async function addSource(env, interaction) {
   const source = parseSource(option(interaction, "source") || "");
   if (!source) {
-    return "Unknown source. Use `r/subreddit`, `u/username`, `redgifs/niche`, `redgifs/tag:name` or a full link.";
+    return "Unknown source. Use `r/subreddit`, `u/username`, `redgifs/niche`, `redgifs/tag:name`, `redgifs/user:name` or a full link.";
   }
   const channelId = option(interaction, "channel") || interaction.channel_id;
   const channelName =
