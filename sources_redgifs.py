@@ -83,8 +83,16 @@ class RedGifsClient:
     def fetch_niche(
         self, niche: str, order: str = "hot", page: int = 1
     ) -> tuple[list[dict] | None, int]:
-        """Zwraca `(filmy, liczba_stron)` albo `(None, 0)` przy błędzie API."""
-        data = self.api_get(f"niches/{niche}/gifs", {"order": order, "count": 40, "page": page})
+        """Zwraca `(filmy, liczba_stron)` dla niszy albo taga (`tag:...`) albo `(None, 0)` przy błędzie."""
+        if niche.startswith("tag:"):
+            tag = niche[4:]
+            api_order = "top7" if order == "hot" else ("top28" if order == "top" else order)
+            data = self.api_get(
+                "gifs/search",
+                {"tags": tag, "order": api_order, "count": 40, "page": page, "type": "g"},
+            )
+        else:
+            data = self.api_get(f"niches/{niche}/gifs", {"order": order, "count": 40, "page": page})
         if data is None:
             return None, 0
         gifs = [

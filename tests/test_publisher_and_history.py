@@ -305,6 +305,34 @@ class TestCleanupFiltering(unittest.TestCase):
         self.assertEqual(entry["media_items"][0]["perceptual"], [])
 
 
+class TestRedGifsTags(unittest.TestCase):
+    def test_fetch_niche_dispatches_tag_search_and_niche(self) -> None:
+        from sources_redgifs import RedGifsClient
+
+        client = RedGifsClient()
+        calls: list[tuple[str, dict | None]] = []
+
+        def fake_api_get(path: str, params: dict | None = None):
+            calls.append((path, params))
+            return {"gifs": [{"id": "ClipOne"}], "pages": 5}
+
+        client.api_get = fake_api_get  # type: ignore[method-assign]
+        gifs_tag, pages_tag = client.fetch_niche("tag:blacked", order="hot", page=1)
+        self.assertEqual(pages_tag, 5)
+        self.assertEqual(len(gifs_tag or []), 1)
+        self.assertEqual(calls[-1][0], "gifs/search")
+        self.assertEqual(
+            calls[-1][1],
+            {"tags": "blacked", "order": "top7", "count": 40, "page": 1, "type": "g"},
+        )
+
+        client.fetch_niche("tag:blacked", order="top", page=2)
+        self.assertEqual(calls[-1][1]["order"], "top28")
+
+        client.fetch_niche("femboys", order="hot", page=1)
+        self.assertEqual(calls[-1][0], "niches/femboys/gifs")
+
+
 class TestRedditPause(unittest.TestCase):
     def test_is_reddit_paused_from_remote_state_and_env_override(self) -> None:
         st = StateStore(api_url="https://example.workers.dev", secret="sec")
